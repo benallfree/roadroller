@@ -456,6 +456,7 @@ export class LogisticMixModel {
 
         // since CM is the last model and predictions are not stored,
         // we can just compute the external probability directly.
+        this.total = total;
         const mixedProb = ((2 << this.precision) - 1) / (1 + Math.exp(-total));
         this.mixedProb = mixedProb | 1;
 
@@ -535,6 +536,10 @@ export class DefaultModel extends LogisticMixModel {
 // DYN_MODEL_WORD: an extra context model (placed first) whose context is a hash
 //   of the current run of letters (plus @ and `), or nothing outside such a run.
 // DYN_MODEL_MIXCTX: the mixer keeps one weight set per (previous byte >> 5).
+// DYN_MODEL_APM: an adaptive probability map (33 interpolated buckets over the
+//   mixer's stretched output, one row per partial-byte context) averaged with
+//   the mixer output. the mixer learns from the final probability.
+const APM_RECIP_RATE = 25;
 export class UpgradedModel extends DefaultModel {
     constructor(options) {
         const { dynamicModels } = options;
@@ -544,6 +549,43 @@ export class UpgradedModel extends DefaultModel {
         this.mixerContext = !!(dynamicModels & DYN_MODEL_MIXCTX);
         this.weightShift = ceilLog2(this.models.length);
         this.word = 0;
+
+        this.apm = !!(dynamicModels & DYN_MODEL_APM);
+        if (this.apm) {
+            // decoder: [...Array(N)].map((_,i)=>1/(1+Math.exp(8-i%33/2)))
+            this.apmTable = [];
+            for (let i = 0; i < (33 << options.inBits); ++i) this.apmTable.push(1 / (1 + Math.exp(8 - i % 33 / 2)));
+            this.apmBitContext = 1;
+        }
+    }
+
+    predict(context = 0) {
+        const prob = super.predict(context);
+        if (!this.apm) return prob;
+
+        // decoder (Σ is -total before this):
+        //   ξ=Math.min(Math.max(16-Σ*2,0),31.99),ζ=ν*33+ξ|0,
+        //   Σ=~-θ*(1/(1+Math.exp(Σ))+A[ζ]+(A[ζ+1]-A[ζ])*(ξ%=1))/2|1
+        const sum = -this.total;
+        let x = Math.min(Math.max(16 - sum * 2, 0), 31.99);
+        const k = this.apmBitContext * 33 + x | 0;
+        x %= 1;
+        const t = this.apmTable;
+        this.apmIndex = k;
+        this.apmFrac = x;
+        this.mixedProb = ((2 << this.precision) - 1) * (1 / (1 + Math.exp(sum)) + t[k] + (t[k + 1] - t[k]) * x) / 2 | 1;
+        return this.mixedProb >> 1;
+    }
+
+    update(actualBit, context = 0) {
+        super.update(actualBit, context);
+        if (!this.apm) return;
+
+        // decoder: A[ζ]+=(β-A[ζ])*(1-ξ)/25,A[ζ+1]+=(β-A[ζ+1])*ξ/25
+        const t = this.apmTable, k = this.apmIndex, x = this.apmFrac;
+        t[k] += (actualBit - t[k]) * (1 - x) / APM_RECIP_RATE;
+        t[k + 1] += (actualBit - t[k + 1]) * x / APM_RECIP_RATE;
+        this.apmBitContext = this.apmBitContext * 2 + actualBit;
     }
 
     flushByte(currentByte, inBits) {
@@ -557,6 +599,7 @@ export class UpgradedModel extends DefaultModel {
         if (this.mixerContext) {
             this.weightOffset = currentByte >> 5 << this.weightShift;
         }
+        this.apmBitContext = 1;
     }
 }
 
@@ -1055,6 +1098,7 @@ export class Packer {
 
         const wordModel = !!(options.dynamicModels & DYN_MODEL_WORD);
         const mixerContext = !!(options.dynamicModels & DYN_MODEL_MIXCTX);
+        const apm = !!(options.dynamicModels & DYN_MODEL_APM);
         const numModels = numModelsFromOptions(options);
         // mixer weight index, see UpgradedModel
         const weightShift = ceilLog2(numModels);
@@ -1184,6 +1228,10 @@ export class Packer {
             [`π`, `new Uint${predictionBits}Array(${contextSize}).fill(1<<${precision - 1})`],
             [`κ`, `new Uint${countBits}Array(${contextSize})`],
         ];
+        if (apm) {
+            // ψ: APM table, see UpgradedModel
+            secondLineInit.push([`ψ`, `[...Array(${33 << inBits})].map((δ,μ)=>1/(1+Math.exp(8-μ%33/2)))`]);
+        }
         if (!options.allowFreeVars) {
             // see step 2 for the description
             secondLineInit.unshift([`ο`, `[]`]);
@@ -1263,7 +1311,13 @@ export class Packer {
                 // depends both on step 5 (renormalization) and on step 6 (mixed prediction).
                 //
                 // Σ: squash(sum of weighted preds) followed by adjustment
-                `Σ=~-θ/(1+Math.exp(Σ))|1,` +
+                (apm ?
+                    // ξ: APM bucket position (later its fraction), ζ: APM index
+                    `ξ=Math.min(Math.max(16-Σ*2,0),31.99),ζ=ν*33+ξ|0,` +
+                    `Σ=~-θ*(1/(1+Math.exp(Σ))+ψ[ζ]+(ψ[ζ+1]-ψ[ζ])*(ξ%=1))/2|1,`
+                :
+                    `Σ=~-θ/(1+Math.exp(Σ))|1,`
+                ) +
                 // β: decoded bit
                 `β=τ%θ<Σ,` +
                 `τ=τ%θ+(β?Σ:θ-Σ)*(τ>>${precision + 1})-!β*Σ,` +
@@ -1285,6 +1339,7 @@ export class Packer {
                     // update the weight
                     `ω[${weightIndex}]+=ε[μ]*(β-Σ/θ)` +
                 `)),` +
+                (apm ? `ψ[ζ]+=(β-ψ[ζ])*(1-ξ)/${APM_RECIP_RATE},ψ[ζ+1]+=(β-ψ[ζ+1])*ξ/${APM_RECIP_RATE},` : '') +
                 `ν=ν*2+β` +
 
             `)` +
@@ -1367,7 +1422,8 @@ export class Packer {
             // initialized from function arguments, so should be the first
             secondLineInit.map(([v]) => v).join('') +
             // remaining variables can be in any order
-            [...'Σαβδεθκλμνοπρτφχω' + (wordModel ? 'η' : '')]
+            // (χ goes last since it's unused and unnamed when there are no quotes)
+            [...'Σαβδεθκλμνοπρτφω' + (wordModel ? 'η' : '') + (apm ? 'ψξζ' : '') + 'χ']
                 .filter(v => secondLineInit.every(([w]) => v !== w)).join('');
         const actualNames =
             // should use letters from existing names that we can't remove,
@@ -1377,7 +1433,8 @@ export class Packer {
             'Uiny' + // from `Uint##Array`, the best possible without any further duplicate
             'xp' + // from `exp`
             (quotes.length > 0 ? 'f' : '') + // from `for`
-            (wordModel ? 'l' : ''); // from `Math.log`
+            // from `Math.log`, `new` and `map`, as many as the upgrades need
+            'lgwm'.slice(0, (wordModel ? 1 : 0) + (apm ? 3 : 0));
 
         if (options.allowFreeVars) {
             firstLine += ';';
