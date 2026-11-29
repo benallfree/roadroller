@@ -73,6 +73,11 @@ Output options:
 -M|--max-memory MEGABYTES [Range: 10..1024, Default: 150]
   Configures the maximum memory usage.
   The actual usage might be lower. Use -v to print the actual usage.
+-Zde|--dense-output [Default: false]
+  Writes the compressed data with 93 printable ASCII characters
+  instead of 64, so the raw output is about 8% smaller but compresses
+  worse with DEFLATE (zip, gzip). Use it when the raw size matters.
+  The optimizer then minimizes the raw size.
 -D|--dirty [Default: false]
   Allow the decoder to pollute the global scope.
   This is unsafe in general, but if you know that this is safe
@@ -100,6 +105,12 @@ Output options:
     1        Puts quoted strings (', ", \`) into a separate context.
              This is only useful when every quotes are paired, so it
              can't be used in English texts with contractions (e.g. isn't).
+    2        Adds a context model for the current run of letters.
+    4        Picks the mixer weights by the previous byte >> 5.
+    8        Adds an adaptive probability map (APM) after the mixer.
+             2, 4 and 8 make the decoder larger (~25, ~10 and ~90 bytes)
+             and only pay off for larger inputs; they also disable the
+             faster WebAssembly model, so packing gets slower.
 -Zlr|--learning-rate RATE [Range: 1..2^53, Default: 500]
   Configures the learning rate of context mixer; smaller adapts faster.
 -Zmc|--model-max-count COUNT [Range: 1..32767, Default: 5]
@@ -233,6 +244,9 @@ async function parseArgs(args) {
         } else if (m = matchOptArg('max-memory', 'M')) {
             if (options.maxMemoryMB !== undefined) throw 'duplicate --max-memory arguments';
             options.maxMemoryMB = parseInt(getArg(m), 10);
+        } else if (matchOpt('dense-output', 'Zde')) {
+            if (options.denseOutput !== undefined) throw 'duplicate --dense-output arguments';
+            options.denseOutput = true;
         } else if (m = matchOptArg('dirty', 'D')) {
             if (options.allowFreeVars !== undefined) throw 'duplicate --dirty arguments';
             options.allowFreeVars = true;

@@ -803,6 +803,16 @@ const contextBitsFromMaxMemory = options => {
     return contextBits;
 };
 
+// denseOutput maps a base-93 digit d to the printable ASCII 32+d, skipping ' (39) and \ (92).
+// the decoder reverses this with `c-32-(c>39)-(c>92)`.
+const DENSE_BASE = 93;
+const denseSymbol = d => {
+    let c = 32 + d;
+    if (c >= 39) ++c;
+    if (c >= 92) ++c;
+    return c;
+};
+
 // String.fromCharCode(...array) is short but doesn't work when array.length is "long enough".
 // the threshold is implementation-defined, but 2^16 - epsilon seems common.
 const TEXT_DECODER_THRESHOLD = 65000;
@@ -823,6 +833,7 @@ export class Packer {
             dynamicModels: options.dynamicModels,
             allowFreeVars: options.allowFreeVars,
             disableWasm: options.disableWasm,
+            denseOutput: options.denseOutput,
         };
 
         this.inputs = inputs.map(({ data, type, action }) => ({ data, type, action })); // for worker threads
@@ -1083,7 +1094,10 @@ export class Packer {
         const combinedInput = [...preparedText.text, ...preparedJs.code].map(c => c.charCodeAt(0));
 
         const inBits = combinedInput.every(c => c <= 0x7f) ? 7 : 8;
-        const outBits = 6;
+        // denseOutput: base-93 symbols, i.e. printable ASCII except ' and \ (see DENSE_* below),
+        // for when the raw size matters more than the size after DEFLATE.
+        const dense = !!options.denseOutput;
+        const outBits = dense ? -DENSE_BASE : 6;
         // TODO again, this should be controlled dynamically
         const modelQuotes = !!(options.dynamicModels & DYN_MODEL_QUOTES);
 
@@ -1199,19 +1213,25 @@ export class Packer {
         // ι: compressed data, where lowest 6 bits are used and higher bits are chosen to avoid escape sequences.
         // this should be isolated from other code for the best DEFLATE result.
         const sixBit = c => c === 0x1c || c === 0x3f ? c : c | 0x40;
+        const outSymbols = dense ? DENSE_BASE : 1 << outBits;
+        const encodeSymbol = dense ? denseSymbol : sixBit;
         // the first few bits are the initial state, loaded immediately at the beginning.
         const stateBytes = [];
         let st = state;
         while (st > 0) {
-            stateBytes.unshift(st & ((1 << outBits) - 1));
-            st >>= outBits;
+            stateBytes.unshift(st % outSymbols);
+            st = Math.floor(st / outSymbols);
         }
-        let firstLine = `ι='${String.fromCharCode(...stateBytes.map(sixBit))}`;
+        let data = String.fromCharCode(...stateBytes.map(encodeSymbol));
         const CHUNK_SIZE = 8192;
         for (let i = 0; i < buf.length; i += CHUNK_SIZE) {
-            firstLine += String.fromCharCode(...buf.slice(i, i + CHUNK_SIZE).map(sixBit));
+            data += String.fromCharCode(...buf.slice(i, i + CHUNK_SIZE).map(encodeSymbol));
         }
-        firstLine += `'`;
+        if (dense) {
+            // keep `</script` and `<!--` out of the page (the string literal undoes this)
+            data = data.replace(/<(?=[\/!])/g, '\\x3c');
+        }
+        let firstLine = `ι='${data}'`;
 
         // 1. initialize some variables
         // the exact position of initialization depends on the options.
@@ -1372,9 +1392,14 @@ export class Packer {
                 // 5. renormalize (and advance the input offset) if needed
                 // this is also used to read the initial state from the input,
                 // so has to be placed before step 7 (read a single bit).
-                `τ<${pow2(28 - outBits)}` +
+                `τ<${pow2(28 - ceilLog2(outSymbols))}` +
             `;` +
-                `τ=τ*${1<<outBits}|ι.charCodeAt(ρ++)&${(1 << outBits) - 1}` +
+                (dense ?
+                    // α is free here, see denseSymbol for the mapping
+                    `τ=τ*${DENSE_BASE}+(α=ι.charCodeAt(ρ++))-32-(α>39)-(α>92)`
+                :
+                    `τ=τ*${1<<outBits}|ι.charCodeAt(ρ++)&${(1 << outBits) - 1}`
+                ) +
             `);`;
 
         // 10. postprocessing and action
@@ -1438,8 +1463,25 @@ export class Packer {
 
         if (options.allowFreeVars) {
             firstLine += ';';
+        } else if (dense) {
+            // the data is passed as the first argument, outside of the Function body string
+            // so that it only has to avoid ' and \:
+            //   Function(...'Mchar...',"...")('...', /*initial expressions for c, h, ...*/)
+            const data = firstLine.slice(firstLine.indexOf('=') + 1);
+            const args = `${data},` + secondLineInit.map(([, e]) => e).join(',');
+            firstLine = `Function(...'${actualNames}',"`;
+            if (scopeSensitive) {
+                firstLine = prefix + firstLine;
+                const needSpace = outputVar.match(/^[A-Za-z0-9_$\u0380-\u03ff]/);
+                secondLine += `return${needSpace ? ' ' : ''}${outputVar}")(${args})${suffix}`;
+            } else {
+                secondLine += `${prefix}${outputVar}${suffix}")(${args})`;
+            }
+        }
+
+        if (options.allowFreeVars) {
             secondLine = secondLineInit.map(([v, e]) => `${v}=${e};`).join('') + secondLine + prefix + outputVar + suffix;
-        } else {
+        } else if (!dense) {
             // the function call will look like this:
             //   ([M='...',],c,h,a,r,C,o,d,e,...)=>{...})([], /*initial expressions for c, h, ...*/)
             // this is possible because Function arguments are simply concatenated with commas.
@@ -1470,6 +1512,7 @@ export class Packer {
         return {
             firstLine,
             firstLineLengthInBytes: bufLengthInBytes,
+            rawLengthObjective: dense,
             secondLine,
             freeVars,
             maxAbbreviations: preparedJs.maxAbbreviations,
@@ -1754,14 +1797,18 @@ export class Packer {
 }
 
 class Packed {
-    constructor({ firstLine, firstLineLengthInBytes, secondLine, freeVars }) {
+    constructor({ firstLine, firstLineLengthInBytes, secondLine, freeVars, rawLengthObjective }) {
         this.firstLine = firstLine;
+        this.rawLengthObjective = rawLengthObjective;
         this.firstLineLengthInBytes = firstLineLengthInBytes;
         this.secondLine = secondLine;
         this.freeVars = freeVars;
     }
 
     estimateLength() {
+        // denseOutput targets the raw size, so the optimizer should minimize that instead
+        if (this.rawLengthObjective) return this.firstLine.length + this.secondLine.length;
+
         // the first line is mostly 6-bit code, but there are additional characters
         // so one of the 6-bit code literal has to be encoded in 7 bits.
         // if the original data is N bytes the first line will contain about 4/3 N codes,

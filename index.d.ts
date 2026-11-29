@@ -175,6 +175,12 @@ export interface Input {
 
 export const enum DynamicModelFlags {
     Quotes = 1 << 0,
+    /** extra context model hashing the current run of letters (pure JS, slower) */
+    Word = 1 << 1,
+    /** one mixer weight set per (previous byte >> 5) (pure JS, slower) */
+    MixerContext = 1 << 2,
+    /** adaptive probability map after the mixer (pure JS, slower) */
+    Apm = 1 << 3,
 }
 
 export interface PackerOptions {

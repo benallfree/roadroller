@@ -537,3 +537,40 @@ test('optimize gives the same result with or without workers', async t => {
     t.deepEqual(parallel.result.best, single.result.best);
     t.is(parallel.result.bestSize, single.result.bestSize);
 });
+
+//------------------------------------------------------------------------------
+
+const UPGRADE_SAMPLE = `
+    const greeting = "hello, world", other = 'it is "quoted"';
+    function repeatGreeting(times) { let out = []; for (let i = 0; i < times; ++i) out.push(greeting + i); return out.join("</script><!-- ") }
+    repeatGreeting(5).length + other.length
+`;
+const UPGRADE_EXPECTED = (0, eval)(UPGRADE_SAMPLE);
+
+test('model upgrades (dynamicModels bits 2, 4, 8)', t => {
+    for (let dynamicModels = 0; dynamicModels < 16; ++dynamicModels) {
+        for (const allowFreeVars of [false, true]) {
+            const options = { dynamicModels, allowFreeVars };
+            t.is(packAndEval(UPGRADE_SAMPLE, options), UPGRADE_EXPECTED, JSON.stringify(options));
+        }
+    }
+});
+
+test('denseOutput', t => {
+    for (const dynamicModels of [0, 1, 15]) {
+        for (const allowFreeVars of [false, true]) {
+            const options = { dynamicModels, allowFreeVars, denseOutput: true };
+            t.is(packAndEval(UPGRADE_SAMPLE, options), UPGRADE_EXPECTED, JSON.stringify(options));
+            t.is(packAndEval('3 + 4 * 5', options), 23, JSON.stringify(options));
+        }
+    }
+
+    // random data exercises every symbol, including the escaped `</` and `<!`
+    let data = '';
+    while (data.length < 20000) data += String.fromCharCode(...crypto.randomBytes(1 << 12));
+    const packed = pack(data, { type: 'text', action: 'return', sparseSelectors: [0], denseOutput: true });
+    const code = packed.firstLine + packed.secondLine;
+    t.false(/<[\/!]/.test(code));
+    t.false(/[^\x20-\x7e]/.test(code));
+    t.is(packAndReturn(data, { type: 'text', sparseSelectors: [0], denseOutput: true }), data);
+});

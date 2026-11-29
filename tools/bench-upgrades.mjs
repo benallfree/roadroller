@@ -1,8 +1,11 @@
-// Net-size benchmark for model upgrades.
+// Size benchmark for model and output upgrades.
 // usage: node tools/bench-upgrades.mjs <benchDir> '<json {name: options}>' [optimizeLevel]
+// env: FILES=a,b (default wellfire), ZOPFLI=1 to add a zopfli footnote column.
 // For every file <benchDir>/<name>.js and every option set, packs with action `eval`
-// (the shipped form), measures `zopfli -c` bytes, and verifies the decoder by packing
-// with action `return`, evaluating it and comparing with the baseline decoder's output.
+// (the shipped form) and reports the raw size of firstLine + '\n' + secondLine.
+// It then verifies the decoder: packs again with action `return` and the same
+// (possibly optimized) parameters, evaluates it and compares with the baseline
+// decoder's output for the same quotes setting (which changes re-escaping).
 import { Packer } from '../index.mjs';
 import fs from 'fs';
 import path from 'path';
@@ -11,7 +14,7 @@ import { execFileSync } from 'child_process';
 
 const [benchDir, variantsJson = '{"base":{}}', levelArg = '0'] = process.argv.slice(2);
 const level = +levelArg;
-const files = (process.env.FILES || 'lasso,omen,night,bjj').split(',');
+const files = (process.env.FILES || 'wellfire').split(',');
 const variants = JSON.parse(variantsJson);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rrbench-'));
 
@@ -21,39 +24,38 @@ const zopfliSize = code => {
     return execFileSync('zopfli', ['-c', f], { maxBuffer: 1 << 26 }).length;
 };
 
-const pack = async (data, action, options) => {
-    const packer = new Packer([{ data, type: 'js', action }], { ...options });
-    let best;
-    if (level > 0) best = (await packer.optimize(level)).best;
-    const packed = packer.makeDecoder();
-    return { code: packed.firstLine + packed.secondLine, best, options: packer.options };
+const PARAMS = ['sparseSelectors', 'modelMaxCount', 'modelRecipBaseCount', 'precision', 'recipLearningRate', 'numAbbreviations', 'dynamicModels'];
+const pick = o => Object.fromEntries(PARAMS.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
+const run = (data, action, options) => {
+    const p = new Packer([{ data, type: 'js', action }], options).makeDecoder();
+    return (0, eval)(p.firstLine + p.secondLine);
 };
 
-const expected = {};
-for (const f of files) {
-    const data = fs.readFileSync(path.join(benchDir, `${f}.js`), 'utf8');
-    // reference output: baseline decoder, action return
-    expected[f] = (0, eval)((await pack(data, 'return', {})).code);
-}
-
-console.log(`level ${level}  files ${files.join(',')}`);
+const expected = {}; // `${file},${quotesBit}` -> output of the baseline decoder
+console.log(`level ${level}  files ${files.join(',')}  (raw bytes of firstLine+'\\n'+secondLine)`);
 for (const [name, opts] of Object.entries(variants)) {
     const row = [name.padEnd(16)];
     for (const f of files) {
         const t0 = Date.now();
         const data = fs.readFileSync(path.join(benchDir, `${f}.js`), 'utf8');
-        const { code, options } = await pack(data, 'eval', opts);
-        const size = zopfliSize(code);
-        // verify using the same (possibly optimized) parameters
-        const { sparseSelectors, modelMaxCount, modelRecipBaseCount, precision, recipLearningRate, numAbbreviations, dynamicModels } = options;
-        const ret = await (async () => {
-            const packer = new Packer([{ data, type: 'js', action: 'return' }],
-                { ...opts, sparseSelectors, modelMaxCount, modelRecipBaseCount, precision, recipLearningRate, numAbbreviations, dynamicModels });
-            const p = packer.makeDecoder();
-            try { return (0, eval)(p.firstLine + p.secondLine); } catch (e) { return `ERR ${e}`; }
-        })();
-        const ok = ret === expected[f] ? 'ok' : 'FAIL';
-        row.push(`${f}:${size} ${ok} ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+        const packer = new Packer([{ data, type: 'js', action: 'eval' }], { ...opts });
+        if (level > 0) await packer.optimize(level);
+        const packed = packer.makeDecoder();
+        const code = packed.firstLine + '\n' + packed.secondLine;
+
+        const params = pick(packer.options);
+        const quotes = params.dynamicModels & 1;
+        const key = `${f},${quotes}`;
+        if (!(key in expected)) expected[key] = run(data, 'return', { dynamicModels: quotes });
+        let ok;
+        try {
+            ok = run(data, 'return', { ...opts, ...params }) === expected[key] ? 'ok' : 'FAIL';
+        } catch (e) {
+            ok = `ERR ${e}`;
+        }
+        const z = process.env.ZOPFLI ? ` z${zopfliSize(code)}` : '';
+        row.push(`${f}:${code.length}${z} ${ok} ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+        if (level > 0) row.push(JSON.stringify({ ...params, sparseSelectors: undefined }));
     }
     console.log(row.join('  '));
 }
