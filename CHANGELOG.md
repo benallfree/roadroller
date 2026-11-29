@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased (benallfree fork)
+## v2.2.0 (2026-11-29, benallfree fork)
+
+Output is 14–16% smaller in raw bytes on real inputs with `-Zdy15 -Zde124` (Wellfire 52,087 → 44,016 B, lodash.min.js 26,845 → 22,837 B, js-yaml.min.js 15,298 → 13,148 B at -O0). Decoding is slower: about 2.3× with every upgrade on.
+
+Decoder:
+
+- The decoder stub is 113 B smaller on Wellfire (742 → 629 B) with no flags: per-model `[slot, stretch, weight]` records, one pass per bit with a delayed update, abbreviations expanded while decoding, an `Int8Array` for counts, and an uninitialised rANS state.
+- The decoder is an arrow function with every variable as a default parameter, `eval(((M='…',…)=>{…})())`, instead of `Function(...)`. It is strict-mode safe, its names can't shadow the caller's scope, and the data is no longer nested inside a string.
+
+Compression upgrades (`-Zdy` bits, API `dynamicModels`):
+
+- `2`: a word-context model hashed from the current word.
+- `4`: mixer weights chosen by the previous byte `>> mixerContextShift` (`-Zms`, default 5; `-O1` searches 3..6).
+- `8`: an APM/SSE stage with 17 interpolated buckets per partial-byte context, averaged with the mixer.
+
+Output:
+
+- `-Zde93` / `-Zde124` (API `denseOutput`): a base-93 or base-124 alphabet for targets that count raw bytes rather than zipped bytes. The objective defaults to `raw` with it, and precision is capped at 20.
 
 Optimizer:
 
