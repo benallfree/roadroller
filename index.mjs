@@ -1539,7 +1539,8 @@ export class Packer {
         return {
             firstLine,
             firstLineLengthInBytes: bufLengthInBytes,
-            rawLengthObjective: dense,
+            // the dense data literal (in firstLine or secondLine), excluded from the DEFLATE estimate
+            denseData: dense ? `${quote}${data}${quote}` : undefined,
             secondLine,
             freeVars,
             maxAbbreviations: preparedJs.maxAbbreviations,
@@ -1585,7 +1586,7 @@ export class Packer {
 
     // searchOptions:
     //   seed       integer seed for the search's random choices (default 0), so that runs repeat
-    //   objective  'deflate' (estimated Deflate size, default), 'raw' (exact output bytes)
+    //   objective  'deflate' (estimated Deflate size, default), 'raw' (exact output bytes, default with denseOutput)
     //              or a function (packed) => number; lower is better
     //   workers    number of worker threads evaluating candidates (Node.js only, default 1)
     //   batch      candidates evaluated per annealing step (default: workers);
@@ -1598,7 +1599,8 @@ export class Packer {
         }
         level = level || 1;
 
-        const objective = searchOptions.objective || 'deflate';
+        // denseOutput targets the raw size, so that is the default objective there
+        const objective = searchOptions.objective || (this.options.denseOutput ? 'raw' : 'deflate');
         if (!(typeof objective === 'function' || objective === 'deflate' || objective === 'raw')) {
             throw new Error('Packer.optimize: unknown objective');
         }
@@ -1762,9 +1764,8 @@ export class Packer {
         // optimize mixerContextShift if the mixer context is in use (smaller is better for larger inputs)
         if (this.options.dynamicModels & DYN_MODEL_MIXCTX) {
             const shifts = [3, 4, 5, 6];
-            for (let i = 0; i < shifts.length; ++i) {
-                await updateBestAndReportProgress({ ...best, mixerContextShift: shifts[i] }, 'mixerContextShift', i / shifts.length);
-            }
+            await scoreBatch(shifts.map(i => ({ ...best, mixerContextShift: i })), 'mixerContextShift',
+                shifts.map((_, i) => i / shifts.length));
             if (best.mixerContextShift === (this.options.mixerContextShift || DEFAULT_MIXER_CONTEXT_SHIFT)) delete best.mixerContextShift;
         }
 
@@ -1833,17 +1834,21 @@ export class Packer {
 }
 
 class Packed {
-    constructor({ firstLine, firstLineLengthInBytes, secondLine, freeVars, rawLengthObjective }) {
+    constructor({ firstLine, firstLineLengthInBytes, secondLine, freeVars, denseData }) {
         this.firstLine = firstLine;
-        this.rawLengthObjective = rawLengthObjective;
+        this.denseData = denseData;
         this.firstLineLengthInBytes = firstLineLengthInBytes;
         this.secondLine = secondLine;
         this.freeVars = freeVars;
     }
 
     estimateLength() {
-        // denseOutput targets the raw size, so the optimizer should minimize that instead
-        if (this.rawLengthObjective) return this.firstLine.length + this.secondLine.length;
+        if (this.denseData) {
+            // dense data is close to incompressible: count it at its coded size,
+            // and estimate the rest (the decoder) as usual.
+            const code = (this.firstLine + this.secondLine).replace(this.denseData, '');
+            return 35 + Math.ceil(this.firstLineLengthInBytes) + estimateDeflatedSize(code);
+        }
 
         // the first line is mostly 6-bit code, but there are additional characters
         // so one of the 6-bit code literal has to be encoded in 7 bits.

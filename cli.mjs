@@ -59,7 +59,7 @@ Output options:
 --seed SEED [Default: 0]
   Seeds the search's random choices, so the same input and flags
   always give the same result. -OO uses SEED, SEED+1, ... per round.
---objective deflate|raw [Default: deflate]
+--objective deflate|raw [Default: deflate, or raw with -Zde]
   What the search minimizes.
     deflate  Estimated size after Deflate (zip, gzip).
     raw      Exact output bytes, for uncompressed delivery.
@@ -76,7 +76,8 @@ Output options:
 -Zde|--dense-output[=93|124] [Default: off; 93 if given alone]
   Writes the compressed data with more symbols than 64 so the raw
   output gets smaller (it compresses worse with DEFLATE, zip, gzip).
-  Use it when the raw size matters; the optimizer then minimizes it.
+  Use it when the raw size matters; the optimizer then defaults to
+  --objective raw.
     93   Printable ASCII except ' and \ (about 8% smaller).
     124  Every one-byte character except NUL, CR, \ and \` (about 13%
          smaller). The output contains control characters, which are
@@ -427,6 +428,9 @@ async function compress({ inputs, options, optimize, searchOptions, outputPath, 
             if (typeof combined.recipLearningRate === 'number') {
                 args = `-Zlr${combined.recipLearningRate} ${args}`;
             }
+            if (combined.denseOutput) {
+                args = `-Zde${combined.denseOutput === true ? '' : combined.denseOutput} ${args}`;
+            }
             if (typeof combined.mixerContextShift === 'number') {
                 args = `-Zms${combined.mixerContextShift} ${args}`;
             }
@@ -487,7 +491,7 @@ async function compress({ inputs, options, optimize, searchOptions, outputPath, 
                 (stop ? 'search aborted after' : 'search done in') +
                 ` ${(elapsedMsecs / 1000).toFixed(1)}s, use \`${format(result.best)}\` to replicate:`,
                 result.bestSize,
-                `(${searchOptions.objective === 'raw' ? 'raw bytes' : 'estimated'}, ${Math.abs(ratio).toFixed(2)}% ${ratio > 0 ? 'smaller' : 'larger'})`);
+                `(${searchOptions.objective === 'raw' || (searchOptions.objective === undefined && options.denseOutput) ? 'raw bytes' : 'estimated'}, ${Math.abs(ratio).toFixed(2)}% ${ratio > 0 ? 'smaller' : 'larger'})`);
         }
     }
 

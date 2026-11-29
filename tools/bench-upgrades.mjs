@@ -1,6 +1,6 @@
 // Size benchmark for model and output upgrades.
 // usage: node tools/bench-upgrades.mjs <benchDir> '<json {name: options}>' [optimizeLevel]
-// env: FILES=a,b (default wellfire), ZOPFLI=1 to add a zopfli footnote column.
+// env: FILES=a,b (default wellfire), ZOPFLI=1 to add a zopfli footnote column, WORKERS=n for -O levels.
 // For every file <benchDir>/<name>.js and every option set, packs with action `eval`
 // (the shipped form) and reports the raw size of firstLine + secondLine (what the CLI writes).
 // It then verifies the decoder: packs again with action `return` and the same
@@ -39,7 +39,8 @@ for (const [name, opts] of Object.entries(variants)) {
         const t0 = Date.now();
         const data = fs.readFileSync(path.join(benchDir, `${f}.js`), 'utf8');
         const packer = new Packer([{ data, type: 'js', action: 'eval' }], { ...opts });
-        if (level > 0) await packer.optimize(level);
+        // the metric is raw bytes, so every variant optimizes raw bytes (seed 0; batch 1 matches a single thread)
+        if (level > 0) await packer.optimize(level, undefined, { objective: 'raw', seed: 0, batch: 1, workers: +(process.env.WORKERS || 1) });
         const packed = packer.makeDecoder();
         const code = packed.firstLine + packed.secondLine;
 
