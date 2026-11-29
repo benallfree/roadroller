@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (benallfree fork)
+
+Optimizer:
+
+- The search is reproducible: its random choices come from a seeded generator (`--seed`, API `seed`, default 0). `-OO` uses a new seed each round.
+- Selectable objective (`--objective deflate|raw`, API `objective`): the estimated Deflate size as before, the exact output bytes (`Packed.rawLength()`), or a custom function.
+- Parallel search in worker threads (`-j|--workers`, API `workers`, Node.js only). Coordinate searches evaluate their candidates in parallel, and each annealing step tries `--batch` candidates (default: the number of workers) and moves to the best one.
+
 ## v2.1.0 (2021-09-13)
 
 Compression improvements:

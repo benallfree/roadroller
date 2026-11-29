@@ -127,6 +127,14 @@ The actual memory usage can be as low as a half of the specified due to the inte
 
 * Level ∞ is a special option only available in the CLI (`-OO`, with two capital Ohs) and runs increasingly slower optimizations in a run. Once the highest level is reached it runs that level forever. You need to explicitly terminate the search (e.g. CTRL-C), then it will proceed with the best parameters so far.
 
+The search can be steered further (API: the third argument of `Packer.optimize`, e.g. `packer.optimize(1, progress, { seed: 1, objective: 'raw', workers: 8 })`):
+
+* **Seed** (CLI `--seed SEED`, API `seed`, default 0) fixes the search's random choices, so the same input and options always give the same result. Try a few seeds and keep the best.
+
+* **Objective** (CLI `--objective deflate|raw`, API `objective`) is what the search minimizes. `deflate` (default) is the estimated size after Deflate, for zipped or gzipped delivery. `raw` is the exact output bytes, for when the file is served or measured uncompressed. The API also accepts a function `(packed) => number`.
+
+* **Workers** (CLI `-j|--workers NUM`, API `workers`, Node.js only) evaluate candidates in parallel worker threads. Each worker may use as much memory as `-M`. With workers the annealing step also tries several candidates at once (`--batch`, default the number of workers), so the same time buys a much deeper search. Results depend on the seed and the batch size but not on the number of workers.
+
 ### Advanced Configuration
 
 **Number of context bits** (CLI `-Zco|--context-bits BITS`, API `contextBits` in the options object) sets the size of individual model as opposed to the total memory use (`-M`), which is a product of the number of context and the size of each model. This explicit option is most useful for the fair benchmarking, since some parameters like `-Zpr` or `-Zmc` affect the memory use and therefore this parameter.

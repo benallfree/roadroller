@@ -498,3 +498,42 @@ test('parameter agility', t => {
     t.is(packAndEval('3 + 4 * 5', { modelMaxCount: 32767 }), 23);
 });
 
+
+//------------------------------------------------------------------------------
+
+const OPTIMIZE_SAMPLE = 'function f(a,b){return a*b+a-b}' + 'for(let i=0;i<20;i++)console.log(f(i,i+1),"value",i);'.repeat(8);
+
+const optimizeOnce = async (searchOptions, level = 1) => {
+    const packer = new Packer([{ data: OPTIMIZE_SAMPLE, type: 'js', action: 'eval' }], {});
+    const result = await packer.optimize(level, undefined, searchOptions);
+    return { result, packed: packer.makeDecoder() };
+};
+
+test('Packed.rawLength counts UTF-8 bytes', t => {
+    const packed = new Packer([{ data: 'console.log("héllo, 世界 😀")', type: 'js', action: 'eval' }], {}).makeDecoder();
+    t.is(packed.rawLength(), Buffer.byteLength(packed.firstLine + packed.secondLine));
+});
+
+test('optimize is reproducible for a seed', async t => {
+    const a = await optimizeOnce({ seed: 7 });
+    const b = await optimizeOnce({ seed: 7 });
+    t.deepEqual(a.result.best, b.result.best);
+    t.is(a.result.bestSize, b.result.bestSize);
+});
+
+test('optimize with the raw objective minimizes output bytes', async t => {
+    const { result, packed } = await optimizeOnce({ seed: 1, objective: 'raw' });
+    t.is(result.bestSize, packed.rawLength());
+});
+
+test('optimize accepts a custom objective', async t => {
+    const { result, packed } = await optimizeOnce({ seed: 1, objective: p => p.rawLength() * 2 });
+    t.is(result.bestSize, packed.rawLength() * 2);
+});
+
+test('optimize gives the same result with or without workers', async t => {
+    const single = await optimizeOnce({ seed: 3, batch: 4, objective: 'raw' });
+    const parallel = await optimizeOnce({ seed: 3, batch: 4, workers: 3, objective: 'raw' });
+    t.deepEqual(parallel.result.best, single.result.best);
+    t.is(parallel.result.bestSize, single.result.bestSize);
+});

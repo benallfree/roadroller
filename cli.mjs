@@ -56,6 +56,20 @@ Output options:
   Anything beyond -O0 prints the best parameters unless -q is given.
   Pressing Ctrl-C (SIGINT) anytime aborts the search and proceeds
   with the best parameters so far.
+--seed SEED [Default: 0]
+  Seeds the search's random choices, so the same input and flags
+  always give the same result. -OO uses SEED, SEED+1, ... per round.
+--objective deflate|raw [Default: deflate]
+  What the search minimizes.
+    deflate  Estimated size after Deflate (zip, gzip).
+    raw      Exact output bytes, for uncompressed delivery.
+-j|--workers NUM [Default: 1]
+  Evaluates search candidates in NUM worker threads.
+  Each worker can use up to --max-memory.
+--batch NUM [Default: same as -j]
+  Selector candidates tried per annealing step. Results depend on
+  --seed and --batch but not on -j, so fix --batch to reproduce
+  a result on a machine with a different -j.
 -M|--max-memory MEGABYTES [Range: 10..1024, Default: 150]
   Configures the maximum memory usage.
   The actual usage might be lower. Use -v to print the actual usage.
@@ -136,6 +150,7 @@ async function parseArgs(args) {
     let outputPath;
     let nextIsArg = false;
     let verbose = 0; // -1: -q, 0: default, 1: -v, 2: -vv, ...
+    const searchOptions = {};
 
     while (args.length > 0) {
         const opt = args.shift();
@@ -203,6 +218,18 @@ async function parseArgs(args) {
             if (optimize !== undefined) throw 'duplicate --optimize arguments';
             const arg = getArg(m);
             optimize = arg === 'O' ? Infinity : parseInt(arg, 10);
+        } else if (m = matchOptArg('seed')) {
+            if (searchOptions.seed !== undefined) throw 'duplicate --seed arguments';
+            searchOptions.seed = parseInt(getArg(m), 10);
+        } else if (m = matchOptArg('objective')) {
+            if (searchOptions.objective !== undefined) throw 'duplicate --objective arguments';
+            searchOptions.objective = getArg(m);
+        } else if (m = matchOptArg('workers', 'j')) {
+            if (searchOptions.workers !== undefined) throw 'duplicate --workers arguments';
+            searchOptions.workers = parseInt(getArg(m), 10);
+        } else if (m = matchOptArg('batch')) {
+            if (searchOptions.batch !== undefined) throw 'duplicate --batch arguments';
+            searchOptions.batch = parseInt(getArg(m), 10);
         } else if (m = matchOptArg('max-memory', 'M')) {
             if (options.maxMemoryMB !== undefined) throw 'duplicate --max-memory arguments';
             options.maxMemoryMB = parseInt(getArg(m), 10);
@@ -272,6 +299,18 @@ async function parseArgs(args) {
     } else if (!between(0, optimize, 2) && optimize !== Infinity) {
         throw 'invalid --optimize argument';
     }
+    if (searchOptions.seed !== undefined && !between(-(2**31), searchOptions.seed, 2**31 - 1)) {
+        throw 'invalid --seed argument';
+    }
+    if (searchOptions.objective !== undefined && !['deflate', 'raw'].includes(searchOptions.objective)) {
+        throw 'invalid --objective argument';
+    }
+    if (searchOptions.workers !== undefined && !between(1, searchOptions.workers, 256)) {
+        throw 'invalid --workers argument';
+    }
+    if (searchOptions.batch !== undefined && !between(1, searchOptions.batch, 256)) {
+        throw 'invalid --batch argument';
+    }
     if (options.maxMemoryMB !== undefined) {
         if (options.contextBits !== undefined) throw '--max-memory and --context-bits cannot be used together';
         if (!between(10, options.maxMemoryMB, 1024)) throw 'invalid --max-memory argument';
@@ -317,10 +356,10 @@ async function parseArgs(args) {
         return { command, verbose };
     }
 
-    return { command: 'compress', inputs, options, optimize, outputPath, verbose };
+    return { command: 'compress', inputs, options, optimize, searchOptions, outputPath, verbose };
 }
 
-async function compress({ inputs, options, optimize, outputPath, verbose }) {
+async function compress({ inputs, options, optimize, searchOptions, outputPath, verbose }) {
     let packer = new Packer(inputs, options);
     const origLength = inputs.reduce((acc, { data } ) => {
         return acc + (Array.isArray(data) ? data.length : unescape(encodeURIComponent(data)).length);
@@ -381,7 +420,8 @@ async function compress({ inputs, options, optimize, outputPath, verbose }) {
         });
 
         let result;
-        const run = async level => {
+        const baseSeed = searchOptions.seed || 0;
+        const run = async (level, round = 0) => {
             result = await packer.optimize(level, async info => {
                 await new Promise(resolve => setImmediate(resolve)); // allow signals to be delivered
                 if (verbose >= 0) {
@@ -395,7 +435,7 @@ async function compress({ inputs, options, optimize, outputPath, verbose }) {
                     result = info;
                     return false;
                 }
-            });
+            }, { ...searchOptions, seed: baseSeed + round });
             options = { ...options, ...result.best };
         };
 
@@ -404,7 +444,7 @@ async function compress({ inputs, options, optimize, outputPath, verbose }) {
             if (isFinite(optimize)) {
                 await run(optimize);
             } else {
-                for (let i = 1; ; ++i) await run(i);
+                for (let i = 1; ; ++i) await run(i, i - 1);
             }
         } catch (e) {
             if (!(e instanceof Error && e.message === 'search aborted')) throw e;
@@ -418,7 +458,7 @@ async function compress({ inputs, options, optimize, outputPath, verbose }) {
                 (stop ? 'search aborted after' : 'search done in') +
                 ` ${(elapsedMsecs / 1000).toFixed(1)}s, use \`${format(result.best)}\` to replicate:`,
                 result.bestSize,
-                `(estimated, ${Math.abs(ratio).toFixed(2)}% ${ratio > 0 ? 'smaller' : 'larger'})`);
+                `(${searchOptions.objective === 'raw' ? 'raw bytes' : 'estimated'}, ${Math.abs(ratio).toFixed(2)}% ${ratio > 0 ? 'smaller' : 'larger'})`);
         }
     }
 

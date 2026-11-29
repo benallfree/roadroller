@@ -205,6 +205,17 @@ export interface OptimizedPackerOptions {
     dynamicModels?: number;
 }
 
+export interface OptimizeSearchOptions {
+    /** Seed for the search's random choices (default 0). Same input, options and seed give the same result. */
+    seed?: number;
+    /** What the search minimizes: estimated Deflate size (default), exact output bytes, or a custom score. */
+    objective?: 'deflate' | 'raw' | ((packed: Packed) => number);
+    /** Worker threads evaluating candidates (Node.js only, default 1). Cannot be combined with a custom objective. */
+    workers?: number;
+    /** Selector candidates per annealing step (default: workers). Results depend on seed and batch, not on workers. */
+    batch?: number;
+}
+
 export class Packer {
     constructor(inputs: Input[], options: PackerOptions);
     readonly memoryUsageMB: number;
@@ -212,10 +223,12 @@ export class Packer {
 
     optimize(
         progress?: (info: OptimizerProgressInfo<OptimizedPackerOptions>) => undefined | boolean | Promise<undefined | boolean>,
+        searchOptions?: OptimizeSearchOptions,
     ): Promise<OptimizerResult<OptimizedPackerOptions>>;
     optimize(
         level: number,
         progress?: (info: OptimizerProgressInfo<OptimizedPackerOptions>) => undefined | boolean | Promise<undefined | boolean>,
+        searchOptions?: OptimizeSearchOptions,
     ): Promise<OptimizerResult<OptimizedPackerOptions>>;
 }
 
@@ -225,5 +238,7 @@ export interface Packed {
     readonly secondLine: string;
     readonly freeVars: string[];
     estimateLength(): number;
+    /** Exact UTF-8 byte length of firstLine + secondLine. */
+    rawLength(): number;
 }
 

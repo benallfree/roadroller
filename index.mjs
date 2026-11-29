@@ -65,6 +65,42 @@ const approximateWithTwoSigDigits = v => {
     return [mant, exp, mant * tens];
 };
 
+// a small seeded PRNG (mulberry32) so that the optimizer is reproducible. returns floats in [0, 1).
+const makeRandom = seed => {
+    let a = seed | 0;
+    return () => {
+        a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+};
+
+const utf8Length = s => {
+    let n = 0;
+    for (let i = 0; i < s.length; ++i) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) {
+            n += 1;
+        } else if (c < 0x800) {
+            n += 2;
+        } else if ((c & 0xfc00) === 0xd800 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            n += 4; // surrogate pair
+            ++i;
+        } else {
+            n += 3;
+        }
+    }
+    return n;
+};
+
+// the optimizer's objective: lower is better.
+const scorePacked = (packed, objective) => {
+    if (objective === 'raw') return packed.rawLength();
+    if (typeof objective === 'function') return objective(packed);
+    return packed.estimateLength();
+};
+
 // Node.js 14 doesn't have a global performance object.
 const getPerformanceObject = async () => {
     return globalThis.performance || (await import('perf_hooks')).performance;
@@ -700,6 +736,7 @@ export class Packer {
             disableWasm: options.disableWasm,
         };
 
+        this.inputs = inputs.map(({ data, type, action }) => ({ data, type, action })); // for worker threads
         this.inputsByType = {};
         this.evalInput = null;
         for (let i = 0; i < inputs.length; ++i) {
@@ -1335,34 +1372,83 @@ export class Packer {
         return new Packed(result);
     }
 
-    async optimize(level, progress) {
+    // scores one candidate (option overrides on top of this.options) under the given objective.
+    // preprocessed inputs are cached by the options that affect preprocessing.
+    // used by optimize, both in-process and in worker threads (see parallel.mjs).
+    evaluateCandidate(current, objective = 'deflate') {
+        const options = { ...this.options, ...current };
+
+        if (!this.preparedCache) this.preparedCache = new Map();
+        const key = `${options.dynamicModels},${options.numAbbreviations}`;
+        let prepared = this.preparedCache.get(key);
+        if (!prepared) {
+            prepared = {
+                preparedText: Packer.prepareText(this.inputsByType['text'] || [], options),
+                preparedJs: Packer.prepareJs(this.inputsByType['js'] || [], options),
+            };
+            this.preparedCache.set(key, prepared);
+        }
+
+        const [input] = this.inputsByType['text'] || this.inputsByType['js'];
+        const result = Packer.doPack(prepared.preparedText, prepared.preparedJs, input.action, options);
+        return { size: scorePacked(new Packed(result), objective), maxAbbreviations: result.maxAbbreviations };
+    }
+
+    // searchOptions:
+    //   seed       integer seed for the search's random choices (default 0), so that runs repeat
+    //   objective  'deflate' (estimated Deflate size, default), 'raw' (exact output bytes)
+    //              or a function (packed) => number; lower is better
+    //   workers    number of worker threads evaluating candidates (Node.js only, default 1)
+    //   batch      candidates evaluated per annealing step (default: workers);
+    //              results depend on seed and batch but not on workers
+    async optimize(level, progress, searchOptions = {}) {
         if (typeof level === 'function') {
+            searchOptions = progress || {};
             progress = level;
             level = 0;
         }
         level = level || 1;
 
+        const objective = searchOptions.objective || 'deflate';
+        if (!(typeof objective === 'function' || objective === 'deflate' || objective === 'raw')) {
+            throw new Error('Packer.optimize: unknown objective');
+        }
+        const workers = Math.max(1, searchOptions.workers | 0);
+        const batch = Math.max(1, (searchOptions.batch === undefined ? workers : searchOptions.batch) | 0);
+        const random = makeRandom(searchOptions.seed === undefined ? 0 : searchOptions.seed);
+
         const performance = await getPerformanceObject();
         const copy = v => JSON.parse(JSON.stringify(v));
 
-        const cache = new Map(); // `${dynamicModels},${numAbbreviations}` -> { preparedText, preparedJs }
-        const mainInputAction = (this.inputsByType['text'] || this.inputsByType['js'])[0].action;
-
-        let maxAbbreviations = -1;
-        const calculateSize = current => {
-            const options = { ...this.options, ...current };
-
-            const key = `${options.dynamicModels},${options.numAbbreviations}`;
-            if (!cache.has(key)) {
-                const preparedText = Packer.prepareText(this.inputsByType['text'] || [], options);
-                const preparedJs = Packer.prepareJs(this.inputsByType['js'] || [], options);
-                cache.set(key, { preparedText, preparedJs });
+        let pool = null;
+        if (workers > 1) {
+            if (typeof objective === 'function') {
+                throw new Error('Packer.optimize: a custom objective function cannot be used with workers');
             }
+            const { createWorkerPool } = await import('./parallel.mjs');
+            const { resourcePool, ...plainOptions } = this.options;
+            pool = createWorkerPool(this.inputs, plainOptions, workers, objective);
+        }
 
-            const { preparedText, preparedJs } = cache.get(key);
-            const result = Packer.doPack(preparedText, preparedJs, mainInputAction, options);
-            if (maxAbbreviations < 0) maxAbbreviations = result.maxAbbreviations;
-            return new Packed(result).estimateLength();
+        try {
+            return await this.runOptimize(level, progress, { objective, batch, random, pool, performance, copy });
+        } finally {
+            if (pool) await pool.close();
+            this.preparedCache = null;
+        }
+    }
+
+    async runOptimize(level, progress, { objective, batch, random, pool, performance, copy }) {
+        let maxAbbreviations = -1;
+        const evaluateLocally = current => {
+            const { size, maxAbbreviations: max } = this.evaluateCandidate(current, objective);
+            if (maxAbbreviations < 0) maxAbbreviations = max;
+            return size;
+        };
+        // evaluates candidates (in parallel if possible) and returns their sizes in the same order
+        const evaluateBatch = async candidates => {
+            if (pool && candidates.length > 1) return await pool.evaluate(candidates);
+            return candidates.map(evaluateLocally);
         };
 
         const reportProgress = async (pass, passRatio, current, currentSize, currentRejected, bestUpdated) => {
@@ -1379,37 +1465,39 @@ export class Packer {
         const searchStart = performance.now();
 
         let best = {};
-        let bestSize = calculateSize(best);
+        let bestSize = evaluateLocally(best); // always in-process, this also sets maxAbbreviations
         await reportProgress('initial', undefined, best, bestSize, false, true);
 
-        const updateBest = current => {
-            const size = calculateSize(current);
-            let bestUpdated = false;
+        const updateBest = (current, size) => {
             if (size < bestSize) {
                 best = copy(current);
                 bestSize = size;
-                bestUpdated = true;
+                return true;
             }
-            return { size, bestUpdated };
+            return false;
         };
 
-        const updateBestAndReportProgress = async (current, pass, passRatio) => {
-            const { size: currentSize, bestUpdated } = updateBest(current);
-            await reportProgress(pass, passRatio, current, currentSize, !bestUpdated, bestUpdated);
-            return currentSize;
+        // evaluates candidates as a batch, then updates the best and reports each in order,
+        // so the outcome is the same as evaluating them one by one.
+        const scoreBatch = async (candidates, pass, ratios) => {
+            const sizes = await evaluateBatch(candidates);
+            for (let i = 0; i < candidates.length; ++i) {
+                const bestUpdated = updateBest(candidates[i], sizes[i]);
+                await reportProgress(pass, ratios[i], candidates[i], sizes[i], !bestUpdated, bestUpdated);
+            }
+            return sizes;
         };
 
         // minimize f(x) assuming x is an integer and there's the global minimum where 0 < lo <= x <= hi.
         // we don't know anything about f'(x), so we use a modified version of binary search
         // where we pick three points in the range and assume that the smallest is closest to the minimum.
         // the way to pick three points depends on the distribution and affects the search performance.
+        // `make(x)` builds the candidate for x; all candidates of one search only differ in one option.
         const EXP = 1;
         const LINEAR = 0;
-        const search = async (lo, hi, dist, manualValues, score) => {
+        const search = async (lo, hi, dist, manualValues, pass, make) => {
             if (level <= 1) {
-                for (let i = 0; i < manualValues.length; ++i) {
-                    await score(manualValues[i], i / manualValues.length);
-                }
+                await scoreBatch(manualValues.map(make), pass, manualValues.map((_, i) => i / manualValues.length));
                 return;
             }
 
@@ -1429,21 +1517,21 @@ export class Packer {
             const cache = new Map();
             // don't ask me about the ratio computation, this is just an approximation
             const origRange = dist === EXP ? Math.log2(hi) - Math.log2(lo) + 1 : hi - lo;
-            const evaluate = async x => {
-                let y = cache.get(x);
-                if (!y) {
-                    const range = dist === EXP ? Math.log2(hi) - Math.log2(lo) + 1 : hi - lo;
-                    y = await score(x, 1 - Math.log(range) / Math.log(origRange));
-                    cache.set(x, y);
+            const evaluate = async xs => {
+                const range = dist === EXP ? Math.log2(hi) - Math.log2(lo) + 1 : hi - lo;
+                const ratio = 1 - Math.log(range) / Math.log(origRange);
+                const missing = [...new Set(xs.filter(x => !cache.has(x)))];
+                if (missing.length > 0) {
+                    const sizes = await scoreBatch(missing.map(make), pass, missing.map(() => ratio));
+                    missing.forEach((x, i) => cache.set(x, sizes[i]));
                 }
-                return y;
+                return xs.map(x => cache.get(x));
             };
 
             let q2 = mid(lo, hi);
             while (hi - lo >= 4) {
                 const xx = [lo, mid(lo, q2), q2, mid(q2, hi), hi];
-                const yy = [];
-                for (const x of xx) yy.push(await evaluate(x));
+                const yy = await evaluate(xx);
 
                 let min = 0;
                 for (let i = 1; i < 5; ++i) {
@@ -1462,73 +1550,80 @@ export class Packer {
                 }
             }
             // make sure that everything in the final range has been evaluated
-            for (let x = lo + 1; x < hi; ++x) await evaluate(x);
+            const rest = [];
+            for (let x = lo + 1; x < hi; ++x) rest.push(x);
+            await evaluate(rest);
         };
 
         // optimize modelRecipBaseCount
-        await search(1, 1000, EXP, [10, 20, 50, 100], async (i, ratio) => {
-            return await updateBestAndReportProgress({ ...best, modelRecipBaseCount: i }, 'modelRecipBaseCount', ratio);
-        });
+        await search(1, 1000, EXP, [10, 20, 50, 100], 'modelRecipBaseCount',
+            i => ({ ...best, modelRecipBaseCount: i }));
 
         // optimize modelMaxCount
-        await search(1, 32767, EXP, [4, 5, 6], async (i, ratio) => {
-            return await updateBestAndReportProgress({ ...best, modelMaxCount: i }, 'modelMaxCount', ratio);
-        });
+        await search(1, 32767, EXP, [4, 5, 6], 'modelMaxCount',
+            i => ({ ...best, modelMaxCount: i }));
         if (best.modelMaxCount === this.options.modelMaxCount) delete best.modelMaxCount;
 
         // optimize dynamicModels
-        for (let i = 0; i < 2; ++i) {
-            await updateBestAndReportProgress({ ...best, dynamicModels: i }, 'dynamicModels', i / 2);
-        }
+        await scoreBatch([0, 1].map(i => ({ ...best, dynamicModels: i })), 'dynamicModels', [0, 1 / 2]);
         if (best.dynamicModels === this.options.dynamicModels) delete best.dynamicModels;
 
         // optimize numAbbreviations
-        await search(0, maxAbbreviations, LINEAR, [0, 16, 32, 64], async (i, ratio) => {
-            return await updateBestAndReportProgress({ ...best, numAbbreviations: i }, 'numAbbreviations', ratio);
-        });
+        await search(0, maxAbbreviations, LINEAR, [0, 16, 32, 64], 'numAbbreviations',
+            i => ({ ...best, numAbbreviations: i }));
         if (best.numAbbreviations === this.options.numAbbreviations) delete best.numAbbreviations;
 
-        // optimize sparseSelectors by simulated annealing
+        // optimize sparseSelectors by simulated annealing.
+        // each step tries `batch` random neighbors of the current state and moves to the best of them
+        // with the usual acceptance probability; with batch = 1 this is the plain annealing.
         let current = this.options.sparseSelectors.slice();
         let currentSize = bestSize;
-        const taboo = new Map();
         let temperature = 1;
         const targetTemperature = level >= 2 ? 0.1 : 0.9;
         while (temperature > targetTemperature) {
-            const next = current.slice();
+            const nexts = [];
+            for (let b = 0; b < batch; ++b) {
+                const next = current.slice();
+                let added;
+                do {
+                    added = random() * AUTO_SELECTOR_LIMIT | 0;
+                } while (next.includes(added));
+                next[random() * next.length | 0] = added;
+                next.sort((a, b) => a - b);
+                nexts.push(next);
+            }
 
-            let added;
-            do {
-                added = Math.random() * AUTO_SELECTOR_LIMIT | 0;
-            } while (next.includes(added));
-            next[Math.random() * next.length | 0] = added;
-            next.sort((a, b) => a - b);
+            const candidates = nexts.map(next => ({ ...best, sparseSelectors: next }));
+            const sizes = await evaluateBatch(candidates);
+            let chosen = 0;
+            for (let i = 1; i < sizes.length; ++i) {
+                if (sizes[i] < sizes[chosen]) chosen = i;
+            }
 
-            const { size: nextSize, bestUpdated } = updateBest({ ...best, sparseSelectors: next });
             // if nextSize > currentSize then accept by some probability exp(delta / kT) < 1
-            const rejected = Math.exp((currentSize - nextSize) / (6 * temperature)) < Math.random();
-            await reportProgress(
-                'sparseSelectors', Math.log(temperature) / Math.log(targetTemperature),
-                { ...best, sparseSelectors: next }, nextSize,
-                rejected, bestUpdated);
+            const rejected = Math.exp((currentSize - sizes[chosen]) / (6 * temperature)) < random();
+            const passRatio = Math.log(temperature) / Math.log(targetTemperature);
+            for (let i = 0; i < candidates.length; ++i) {
+                const bestUpdated = updateBest(candidates[i], sizes[i]);
+                await reportProgress('sparseSelectors', passRatio, candidates[i], sizes[i],
+                    i === chosen ? rejected : true, bestUpdated);
+            }
             if (!rejected) {
-                current = next;
-                currentSize = nextSize;
+                current = nexts[chosen];
+                currentSize = sizes[chosen];
             }
 
             temperature *= 0.99;
         }
 
         // optimize precision
-        await search(1, 21, LINEAR, [12, 14, 16], async (i, ratio) => {
-            return await updateBestAndReportProgress({ ...best, precision: i }, 'precision', ratio);
-        });
+        await search(1, 21, LINEAR, [12, 14, 16], 'precision',
+            i => ({ ...best, precision: i }));
         if (best.precision === this.options.precision) delete best.precision;
 
         // optimize recipLearningRate
-        await search(1, 99999, EXP, [500, 750, 1000, 1250, 1500], async (i, ratio) => {
-            return await updateBestAndReportProgress({ ...best, recipLearningRate: i }, 'recipLearningRate', ratio);
-        });
+        await search(1, 99999, EXP, [500, 750, 1000, 1250, 1500], 'recipLearningRate',
+            i => ({ ...best, recipLearningRate: i }));
         if (best.recipLearningRate === this.options.recipLearningRate) delete best.recipLearningRate;
 
         // apply the final result to this
@@ -1558,6 +1653,11 @@ class Packed {
             incompressibleFirstLineLength +
             Math.ceil(this.firstLineLengthInBytes * (1 + 1/384)) +
             estimateDeflatedSize(this.secondLine));
+    }
+
+    // the exact UTF-8 byte length of the output (firstLine + secondLine).
+    rawLength() {
+        return utf8Length(this.firstLine) + utf8Length(this.secondLine);
     }
 }
 
