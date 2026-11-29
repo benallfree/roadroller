@@ -4,22 +4,38 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
 
 jobs:
   deploy:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v2
-        with:
-          submodules: false
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Copy the demo to the target dir
-        run: mkdir -p public && cp tools/demo-compressed.html public/index.html
+      - name: Assemble the site (comparison page at /, demo at /demo/)
+        run: |
+          mkdir -p public/demo
+          cp site/index.html public/index.html
+          cp tools/demo-compressed.html public/demo/index.html
+          touch public/.nojekyll
 
-      - name: Deploy
-        uses: peaceiris/actions-gh-pages@v3
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./public
-          force_orphan: true
+          path: ./public
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
