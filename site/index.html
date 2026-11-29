@@ -4,7 +4,7 @@
 <title>Roadroller 2.2</title>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Roadroller 2.2 packs the same JavaScript 14–16% smaller in raw bytes than 2.1.0.">
+<meta name="description" content="Roadroller 2.2 against 2.1.0 at best settings: 1.7–2.6% smaller zips, 14–16% smaller raw output.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
 <style>
@@ -45,6 +45,12 @@ h1 span { font-weight: 400; color: var(--new-ink); }
 .tag { margin: 0; font: 14px var(--mono); color: var(--muted); }
 .pitch { margin: 0; max-width: 34em; text-wrap: balance; }
 .pitch strong { color: var(--new-ink); }
+.onboard { display: inline-flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 12px; padding: 10px 18px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--fg); font: 600 15px var(--sans); cursor: pointer; }
+.onboard:hover { border-color: var(--new); }
+.onboard .agents { font: 400 12px var(--mono); color: var(--muted); }
+.copied { min-height: 1.2em; font-size: 13px; color: var(--new-ink); }
+.copied:empty { display: none; }
 .install { display: grid; gap: 6px; justify-items: center; font-size: 13px; color: var(--muted); }
 .try { margin-top: 6px; font: 600 14px var(--sans); color: var(--new-ink); }
 .install code { display: inline-block; max-width: 100%; overflow-x: auto; white-space: nowrap; }
@@ -104,27 +110,43 @@ footer { text-align: center; font-size: 13px; color: var(--muted); }
     </svg>
     <h1>roadroller<span>@2.2</span></h1>
     <p class="tag">a context-mixing packer for size-limited JavaScript</p>
-    <p class="pitch">Roadroller 2.2 emits the same payload <strong>14–16% smaller in raw bytes</strong> than 2.1.0 on real inputs, from a 113-byte-shorter decoder, three new model upgrades and a denser output alphabet.</p>
+    <p class="pitch">At the best settings each version can find, Roadroller 2.2 makes zipped JavaScript <strong>1.7–2.6% smaller</strong> than 2.1.0, and raw output <strong>14–16% smaller</strong> when the limit counts uncompressed bytes.</p>
+    <button class="onboard" type="button" id="onboard" data-copy="Read https://benallfree.github.io/roadroller/llms.txt and set me up with Roadroller 2.2.">
+      <span>Set it up with your agent</span><span class="agents">Claude Code · Codex · Cursor</span>
+    </button>
+    <span class="copied" id="copied" role="status" aria-live="polite"></span>
     <div class="install">
-      <code>npm i -D github:benallfree/roadroller#v2.2.0</code>
-      <span>then pack for a raw-byte limit with</span>
-      <code>npx roadroller -Zdy15 -Zde124 game.js -o game.rr.js</code>
+      <span>or install it yourself</span>
+      <code>npm i -D github:benallfree/roadroller#v2.2.1</code>
       <a class="try" href="demo/">or try it in the browser →</a>
     </div>
   </header>
 
-  <section class="card" aria-labelledby="raw-h">
+  <section class="card" aria-labelledby="zip-h">
     <div class="card-head">
-      <h2 id="raw-h">Output size</h2>
-      <p>raw bytes of the emitted JS, -O0, decoded output identical</p>
+      <h2 id="zip-h">Zipped size</h2>
+      <p>for limits on a ZIP, like js13k · advzip -4</p>
     </div>
     <div class="legend">
-      <span><i style="background:var(--stock)"></i>2.1.0</span>
-      <span><i style="background:var(--mid)"></i>2.2.0 defaults</span>
-      <span><i style="background:var(--new)"></i>2.2.0 -Zdy15 -Zde124</span>
+      <span><i style="background:var(--stock)"></i>2.1.0 -O2</span>
+      <span><i style="background:var(--mid)"></i>2.2.0 -O2</span>
+      <span><i style="background:var(--new)"></i>2.2.0 -O2 -Zdy15</span>
     </div>
-    <div id="rows" style="display:grid;gap:18px"></div>
-    <p class="fine">Each project's bars are relative to its largest output. The headline compares 2.1.0 with the smaller of the two 2.2.0 outputs. On tiny inputs the model upgrades cost more decoder than they save, so plain defaults win there.</p>
+    <div id="zip" style="display:grid;gap:18px"></div>
+    <p class="fine">Bars start at zero and are relative to each project's largest zip. 2.1.0 got two full <code>-O2</code> searches and keeps the better one. The gain comes from the new models: the smaller decoder saves about 100 raw bytes but almost nothing once deflated, because the old decoder was long but repetitive.</p>
+  </section>
+
+  <section class="card" aria-labelledby="raw-h">
+    <div class="card-head">
+      <h2 id="raw-h">Raw size</h2>
+      <p>for limits on uncompressed bytes</p>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--stock)"></i>2.1.0 -O2</span>
+      <span><i style="background:var(--new)"></i>2.2.0 -O2 -Zdy15 -Zde124</span>
+    </div>
+    <div id="raw" style="display:grid;gap:18px"></div>
+    <p class="fine">Dense output packs about 6.95 bits into each character instead of 6. That's where most of this gain comes from, and it doesn't carry over to ZIP limits: zipping the dense output gives a slightly bigger file than plain <code>-Zdy15</code>.</p>
   </section>
 
   <section class="card" aria-labelledby="what-h">
@@ -133,9 +155,9 @@ footer { text-align: center; font-size: 13px; color: var(--muted); }
       <p>since 2.1.0 (September 2021)</p>
     </div>
     <ul class="notes">
-      <li><b>Smaller decoder.</b> The stub drops from 742 to 629 bytes on Wellfire: per-model <code>[slot, stretch, weight]</code> records, one pass per bit with a delayed update, abbreviations expanded during decoding, and a strict-mode-safe arrow wrapper instead of <code>Function(...)</code>. Every input gains this with no flags.</li>
-      <li><b>Model upgrades</b> (<code>-Zdy</code> bits): <code>2</code> adds a word-context model, <code>4</code> picks mixer weights by the previous byte (<code>-Zms</code> sets the shift), <code>8</code> adds an APM/SSE stage after the mixer. <code>-Zdy15</code> turns on all three alongside the default JS model.</li>
-      <li><b>Dense output</b> (<code>-Zde93</code>, <code>-Zde124</code>): stores about 6.5 or 6.95 bits per character instead of 6, for targets that count raw bytes rather than zipped bytes. Use the default output when the limit is on a ZIP.</li>
+      <li><b>Model upgrades</b> (<code>-Zdy</code> bits, summed): <code>2</code> adds a word-context model, <code>4</code> picks mixer weights by the previous byte (<code>-Zms</code> sets the shift), <code>8</code> adds an APM/SSE correction stage. <code>-Zdy15</code> turns on all three with the default JS model. This is what makes zips smaller.</li>
+      <li><b>Dense output</b> (<code>-Zde93</code>, <code>-Zde124</code>): about 6.5 or 6.95 bits per character instead of 6, for raw-byte limits only. <code>-Zde124</code> writes control characters; <code>-Zde93</code> stays printable.</li>
+      <li><b>Smaller decoder.</b> 742 to 629 bytes on Wellfire, on by default, and strict-mode safe: an arrow wrapper instead of <code>Function(...)</code>, so it runs inside <code>&lt;script type="module"&gt;</code>.</li>
       <li><b>Optimizer.</b> Seeded, reproducible search (<code>--seed</code>), a selectable objective (<code>--objective raw</code>), and worker threads (<code>-j</code>).</li>
     </ul>
   </section>
@@ -143,10 +165,10 @@ footer { text-align: center; font-size: 13px; color: var(--muted); }
   <section class="card" aria-labelledby="cost-h">
     <div class="card-head">
       <h2 id="cost-h">Decode time</h2>
-      <p>Node 24, Apple M1 Max, one run each</p>
+      <p>default parameters · Node 24 · Apple M1 Max</p>
     </div>
     <div id="time" style="display:grid;gap:18px"></div>
-    <p class="fine">The smaller decoder destructures records in its hot loop, and the upgrades add models, so decoding is slower: Wellfire takes 3.3 s with every upgrade on, against 1.4 s on 2.1.0. That's paid once at page load.</p>
+    <p class="fine">More models and a tighter loop make decoding slower: Wellfire takes 3.3 s with every upgrade on, against 1.4 s on 2.1.0. It's paid once at page load, so show something while it runs.</p>
   </section>
 
   <section class="card" aria-labelledby="num-h">
@@ -155,50 +177,52 @@ footer { text-align: center; font-size: 13px; color: var(--muted); }
       <p>bytes</p>
     </div>
     <div class="scroll"><table id="tbl"></table></div>
-    <p class="fine">Inputs: the Wellfire js13k game build, <code>lodash.min.js</code> 4.18.1 and <code>js-yaml.min.js</code> 3.15.2 from npm, and a 45-byte <code>document.body.innerHTML</code> one-liner. All packed as JS with action <code>eval</code> and default parameters (no optimizer run), so the model is the same across versions apart from the flags shown. Every 2.2.0 output was evaluated and checked to decode to the same string as 2.1.0's.</p>
+    <p class="fine">Inputs: the Wellfire js13k game build, <code>lodash.min.js</code> 4.18.1 and <code>js-yaml.min.js</code> 3.15.2. Each was packed as JS with action <code>eval</code> by the CLI at <code>-O2</code> (2.2.0 with <code>-j4</code>), and each output was zipped alone with <code>advzip -a -4 -i 50</code>. Every output was run and checked to decode to the same JS as 2.1.0's. On lodash the preprocessing spaces a few tokens differently depending on the abbreviation count the search picks; the tokens are identical. "zip of input" is the minified input zipped without Roadroller.</p>
   </section>
 
-  <footer>Roadroller by <a href="https://github.com/lifthrasiir/roadroller">Kang Seonghoon</a> · <a href="demo/">online demo</a> · 2.2 fork at <a href="https://github.com/benallfree/roadroller">benallfree/roadroller</a></footer>
+  <footer>Roadroller by <a href="https://github.com/lifthrasiir/roadroller">Kang Seonghoon</a> · <a href="demo/">online demo</a> · <a href="llms.txt">llms.txt</a> · 2.2 fork at <a href="https://github.com/benallfree/roadroller">benallfree/roadroller</a></footer>
 </div>
 
 <script>
 const data = [
-  { name: "Wellfire", note: "js13k game, 150 KB", input: 150372, stock: [52087, 1427], stub: [51974, 2237], best: [44016, 3295] },
-  { name: "lodash.min.js", note: "73 KB", input: 73234, stock: [26845, 565], stub: [26771, 891], best: [22837, 1352] },
-  { name: "js-yaml.min.js", note: "42 KB", input: 42502, stock: [15298, 338], stub: [15224, 555], best: [13148, 815] },
-  { name: "hello world", note: "45 B", input: 45, stock: [699, 6], stub: [627, 5], best: [905, 4] },
+  { name: "Wellfire", note: "js13k game, 150 KB", zip: { stock: 38750, mid: 38682, best: 37750 }, raw: { stock: 51488, best: 43394 }, time: { stock: 1427, mid: 2237, best: 3295 }, inZip: 47703, input: 150372 },
+  { name: "lodash.min.js", note: "73 KB", zip: { stock: 20039, mid: 20052, best: 19509 }, raw: { stock: 26545, best: 22534 }, time: { stock: 565, mid: 891, best: 1352 }, inZip: 24859, input: 73234 },
+  { name: "js-yaml.min.js", note: "42 KB", zip: { stock: 11494, mid: 11478, best: 11300 }, raw: { stock: 15218, best: 13049 }, time: { stock: 338, mid: 555, best: 815 }, inZip: 13311, input: 42502 },
 ];
 const fmt = n => n.toLocaleString("en-US");
-const series = [["stock", "roadroller@2.1.0", "--stock"], ["stub", "roadroller@2.2.0", "--mid"], ["best", "… -Zdy15 -Zde124", "--new"]];
+const COLORS = { stock: "--stock", mid: "--mid", best: "--new" };
 
-function project(d, idx, unit, headline) {
-  const max = Math.max(...series.map(([k]) => d[k][idx]));
-  const min = Math.min(...series.map(([k]) => d[k][idx]));
-  const bars = series.map(([k, label, color]) => {
-    const v = d[k][idx];
-    return `<div class="bar-row"><span class="lbl">${label}</span>
-      <div class="track"><div class="fill" style="width:${(v / max * 100).toFixed(1)}%;background:var(${color})"></div></div>
-      <span class="val${v === min ? " best" : ""}">${unit(v)}</span></div>`;
-  }).join("");
-  return `<div class="proj"><div class="proj-head"><h3>${d.name}<small>${d.note}</small></h3>${headline(d)}</div>${bars}</div>`;
+function project(d, vals, labels, unit, headline) {
+  const keys = Object.keys(labels);
+  const max = Math.max(...keys.map(k => vals[k]));
+  const min = Math.min(...keys.map(k => vals[k]));
+  const bars = keys.map(k => `<div class="bar-row"><span class="lbl">${labels[k]}</span>
+      <div class="track"><div class="fill" style="width:${(vals[k] / max * 100).toFixed(1)}%;background:var(${COLORS[k]})"></div></div>
+      <span class="val${vals[k] === min ? " best" : ""}">${unit(vals[k])}</span></div>`).join("");
+  return `<div class="proj"><div class="proj-head"><h3>${d.name}<small>${d.note}</small></h3>${headline}</div>${bars}</div>`;
 }
+const pct = (a, b) => `<span class="save">${((1 - b / a) * 100).toFixed(1)}% smaller</span>`;
+const bytes = v => fmt(v) + " B";
 
-document.getElementById("rows").innerHTML = data.map(d => project(d, 0, v => fmt(v) + " B", d => {
-  const best = Math.min(d.stub[0], d.best[0]);
-  return `<span class="save">${((1 - best / d.stock[0]) * 100).toFixed(1)}% smaller</span>`;
-})).join("");
-
-document.getElementById("time").innerHTML = data.slice(0, 3).map(d => project(d, 1, v => (v / 1000).toFixed(2) + " s", d =>
-  `<span class="save flat">${(d.best[1] / d.stock[1]).toFixed(1)}× with upgrades</span>`)).join("");
+document.getElementById("zip").innerHTML = data.map(d => project(d, d.zip,
+  { stock: "roadroller@2.1.0", mid: "roadroller@2.2.0", best: "… -Zdy15" }, bytes, pct(d.zip.stock, d.zip.best))).join("");
+document.getElementById("raw").innerHTML = data.map(d => project(d, d.raw,
+  { stock: "roadroller@2.1.0", best: "… -Zdy15 -Zde124" }, bytes, pct(d.raw.stock, d.raw.best))).join("");
+document.getElementById("time").innerHTML = data.map(d => project(d, d.time,
+  { stock: "roadroller@2.1.0", mid: "roadroller@2.2.0", best: "… -Zdy15" }, v => (v / 1000).toFixed(2) + " s",
+  `<span class="save flat">${(d.time.best / d.time.stock).toFixed(1)}× with upgrades</span>`)).join("");
 
 document.getElementById("tbl").innerHTML =
-  `<thead><tr><th>input</th><th>input size</th><th>2.1.0</th><th>2.2.0</th><th>-Zdy15</th><th>-Zdy15 -Zde124</th></tr></thead><tbody>` +
-  [
-    ["Wellfire", 150372, 52087, 51974, 50825, 44016],
-    ["lodash.min.js", 73234, 26845, 26771, 26282, 22837],
-    ["js-yaml.min.js", 42502, 15298, 15224, 15059, 13148],
-    ["hello world", 45, 699, 627, 884, 905],
-  ].map(r => `<tr><td>${r[0]}</td>${r.slice(1).map(fmt).map(v => `<td>${v}</td>`).join("")}</tr>`).join("") + `</tbody>`;
+  `<thead><tr><th>input</th><th>minified</th><th>zip of input</th><th>2.1.0 zip</th><th>2.2.0 zip</th><th>2.1.0 raw</th><th>2.2.0 raw</th></tr></thead><tbody>` +
+  data.map(d => `<tr><td>${d.name}</td>${[d.input, d.inZip, d.zip.stock, d.zip.best, d.raw.stock, d.raw.best].map(v => `<td>${fmt(v)}</td>`).join("")}</tr>`).join("") +
+  `</tbody>`;
+
+const btn = document.getElementById("onboard"), note = document.getElementById("copied");
+btn.addEventListener("click", async () => {
+  const text = btn.dataset.copy;
+  try { await navigator.clipboard.writeText(text); note.textContent = "Setup prompt copied. Paste it into your agent."; }
+  catch { note.textContent = text; }
+});
 </script>
 
 </body>

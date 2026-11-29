@@ -1,0 +1,66 @@
+# Roadroller 2.2
+
+> Roadroller is a heavyweight JavaScript packer for size-limited demos and games (js13k and similar). It compresses already-minified JS into a self-decoding JS file. Version 2.2 is a fork of lifthrasiir/roadroller 2.1.0 with a smaller decoder, three optional model upgrades and a dense output mode. Source: https://github.com/benallfree/roadroller (tag v2.2.1). Comparison with 2.1.0: https://benallfree.github.io/roadroller/
+
+## Set it up
+
+1. Requires Node.js 14 or later (16+ is much faster; worker threads need Node). The npm name `roadroller` belongs to upstream 2.1.0, so install 2.2.0 from GitHub:
+
+   ```
+   npm i -D github:benallfree/roadroller#v2.2.1
+   ```
+
+   The CLI is then `npx roadroller`. The library import is `import { Packer } from 'roadroller'`.
+
+2. Feed it minified JS (Terser, esbuild --minify, Closure Compiler). Roadroller only strips a little whitespace itself.
+
+3. Pick the flags by how the size limit is measured. Ask the user if unsure.
+
+   - Limit on a ZIP or gzip (js13k counts the zip): optimize for Deflate, keep the default output, turn on the model upgrades.
+
+     ```
+     npx roadroller -O2 -j4 -Zdy15 game.min.js -o game.rr.js
+     ```
+
+     Then zip with ADVZIP (`advzip -a -4 -i 50 game.zip index.html`) or ECT. Expect zips about 1.7–2.6% smaller than 2.1.0 at its best settings.
+
+   - Limit on raw bytes (the file is measured uncompressed): add dense output. The search objective switches to raw bytes automatically.
+
+     ```
+     npx roadroller -O2 -j4 -Zdy15 -Zde124 game.min.js -o game.rr.js
+     ```
+
+     `-Zde124` writes control characters into the data string. Use `-Zde93` instead if the file must stay printable ASCII. Expect about 14–16% fewer raw bytes than 2.1.0.
+
+4. Save the parameters. `-O2` prints a line like ``use `-Zab32 -Zdy15 -Zms3 -Zlr750 -Zpr14 -S0,1,2,3,7,13,...` to replicate``. Put those flags in the build script so later builds skip the search (`-O0` is implied when parameters are given). Re-run `-O2` occasionally as the code changes.
+
+5. Put the output in the page as a classic or module script. The two output lines form one statement; keep them together and copy the first line byte for byte. The decoder is strict-mode safe and calls a direct `eval`, so the decoded code sees the enclosing scope.
+
+6. Check the result: open the page and confirm it runs. Decoding takes time at load (about 2–3 s for a 150 KB input with `-Zdy15`), so show something first if that matters.
+
+## Flags
+
+- `-O0|1|2|O`: parameter search effort (none, ~30, ~300 attempts, forever until Ctrl-C). `-j N` runs it in N worker threads. `--seed N` makes it reproducible; try a few seeds.
+- `-Zdy FLAGS`: model bits, summed. 1 = JS-aware modelling (default for JS). 2 = word-context model. 4 = mixer weights chosen by the previous byte (`-Zms` sets the shift). 8 = APM/SSE correction stage. 15 = all. Upgrades cost decoder bytes, so on tiny inputs (under a few KB) leave them off.
+- `-Zde[93|124]`: dense output alphabet for raw-byte limits. Hurts zipped size; don't use it for ZIP limits.
+- `--objective deflate|raw`: what the search minimizes. Default `deflate`, or `raw` with `-Zde`.
+- `-M MB`: decoder memory, default 150.
+- `-D`: lets the decoder write globals. Smaller, but unsafe in modules and strict mode.
+
+## Library
+
+```js
+import { Packer } from 'roadroller';
+const packer = new Packer([{ data: minifiedJs, type: 'js', action: 'eval' }], { dynamicModels: 15 });
+await packer.optimize(2, () => {}, { workers: 4 });
+const { firstLine, secondLine } = packer.makeDecoder();
+const output = firstLine + secondLine;
+```
+
+For a raw-byte limit add `denseOutput: 124` to the options.
+
+## Caveats
+
+- Decoding is slower than 2.1.0: the smaller decoder and the upgrades add up to about 2.3x on large inputs.
+- Roadroller is weaker than Deflate at long-distance repeats. Always measure the final zip with and without it.
+- `Math.exp` and `Math.log` results are assumed identical across engines; true for browsers and Node.

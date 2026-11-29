@@ -1,8 +1,15 @@
 # Changelog
 
+## v2.2.1 (2026-11-29, benallfree fork)
+
+No change to the packer or its output. Corrects the 2.2.0 headline and adds the site.
+
+- The 2.2.0 notes compared both versions at `-O0` in raw bytes, where dense output and the smaller decoder give about 15%. With each version's best `-O2` settings and the output zipped with `advzip -4`, 2.2.0 with `-Zdy15` is 1.7–2.6% smaller than 2.1.0 (Wellfire 38,750 → 37,750 B, lodash.min.js 20,039 → 19,509 B, js-yaml.min.js 11,494 → 11,300 B). For raw-byte limits, `-Zdy15 -Zde124` is 14–16% smaller (Wellfire 51,488 → 43,394 B). The smaller decoder saves about 100 raw bytes but almost nothing once zipped.
+- Site at https://benallfree.github.io/roadroller/: the comparison, a "set it up with your agent" prompt backed by `llms.txt`, and the online demo rebuilt with 2.2 at `/demo/`.
+
 ## v2.2.0 (2026-11-29, benallfree fork)
 
-Output is 14–16% smaller in raw bytes on real inputs with `-Zdy15 -Zde124` (Wellfire 52,087 → 44,016 B, lodash.min.js 26,845 → 22,837 B, js-yaml.min.js 15,298 → 13,148 B at -O0). Decoding is slower: about 2.3× with every upgrade on.
+At the best settings each version finds (`-O2`), output is 1.7–2.6% smaller zipped with `-Zdy15` and 14–16% smaller in raw bytes with `-Zdy15 -Zde124`. Decoding is slower: about 2.3× with every upgrade on. See https://benallfree.github.io/roadroller/ for the measurements.
 
 Decoder:
 

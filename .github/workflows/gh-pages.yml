@@ -27,7 +27,7 @@ jobs:
       - name: Assemble the site (comparison page at /, demo at /demo/)
         run: |
           mkdir -p public/demo
-          cp site/index.html public/index.html
+          cp site/index.html site/llms.txt public/
           cp tools/demo-compressed.html public/demo/index.html
           touch public/.nojekyll
 
