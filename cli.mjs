@@ -78,8 +78,8 @@ Output options:
   output gets smaller (it compresses worse with DEFLATE, zip, gzip).
   Use it when the raw size matters; the optimizer then defaults to
   --objective raw.
-    93   Printable ASCII except ' and \ (about 8% smaller).
-    124  Every one-byte character except NUL, CR, \ and \` (about 13%
+    93   Printable ASCII except ' and \\ (about 8% smaller).
+    124  Every one-byte character except NUL, CR, \\ and \` (about 13%
          smaller). The output contains control characters, which are
          fine in a <script> but awkward in editors.
 -D|--dirty [Default: false]
