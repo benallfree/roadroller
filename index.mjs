@@ -805,13 +805,22 @@ const contextBitsFromMaxMemory = options => {
     return contextBits;
 };
 
-// denseOutput maps a base-93 digit d to the printable ASCII 32+d, skipping ' (39) and \ (92).
-// the decoder reverses this with `c-32-(c>39)-(c>92)`.
-const DENSE_BASE = 93;
-const denseSymbol = d => {
-    let c = 32 + d;
-    if (c >= 39) ++c;
-    if (c >= 92) ++c;
+// denseOutput alphabets. a digit d maps to the char code first+d, skipping the codes in `skip`;
+// the decoder reverses this with `c-first-(c>skip[0])-(c>skip[1])...`.
+// - 93 (denseOutput: true or 93): printable ASCII except ' and \, in a '...' string.
+// - 124: every one-byte char except NUL, CR, \ and `, in a `...` template literal.
+//   control characters are valid in <script> (NUL and CR are not kept as is).
+const DENSE_ALPHABETS = {
+    93: { base: 93, first: 32, skip: [39, 92], quote: `'` }, // 32..126
+    124: { base: 124, first: 1, skip: [13, 92, 96], quote: '`' }, // 1..127
+};
+const denseAlphabet = denseOutput =>
+    !denseOutput ? null : DENSE_ALPHABETS[denseOutput === true ? 93 : denseOutput] || (() => {
+        throw new Error('Packer: denseOutput should be true, 93 or 124');
+    })();
+const denseSymbol = ({ first, skip }) => d => {
+    let c = first + d;
+    for (const k of skip) if (c >= k) ++c;
     return c;
 };
 
@@ -1099,8 +1108,10 @@ export class Packer {
         const inBits = combinedInput.every(c => c <= 0x7f) ? 7 : 8;
         // denseOutput: base-93 symbols, i.e. printable ASCII except ' and \ (see DENSE_* below),
         // for when the raw size matters more than the size after DEFLATE.
-        const dense = !!options.denseOutput;
-        const outBits = dense ? -DENSE_BASE : 6;
+        const alphabet = denseAlphabet(options.denseOutput);
+        const dense = !!alphabet;
+        const denseBase = dense ? alphabet.base : 0;
+        const outBits = dense ? -denseBase : 6;
         // TODO again, this should be controlled dynamically
         const modelQuotes = !!(options.dynamicModels & DYN_MODEL_QUOTES);
 
@@ -1219,8 +1230,8 @@ export class Packer {
         // ι: compressed data, where lowest 6 bits are used and higher bits are chosen to avoid escape sequences.
         // this should be isolated from other code for the best DEFLATE result.
         const sixBit = c => c === 0x1c || c === 0x3f ? c : c | 0x40;
-        const outSymbols = dense ? DENSE_BASE : 1 << outBits;
-        const encodeSymbol = dense ? denseSymbol : sixBit;
+        const outSymbols = dense ? denseBase : 1 << outBits;
+        const encodeSymbol = dense ? denseSymbol(alphabet) : sixBit;
         // the first few bits are the initial state, loaded immediately at the beginning.
         const stateBytes = [];
         let st = state;
@@ -1234,10 +1245,13 @@ export class Packer {
             data += String.fromCharCode(...buf.slice(i, i + CHUNK_SIZE).map(encodeSymbol));
         }
         if (dense) {
-            // keep `</script` and `<!--` out of the page (the string literal undoes this)
+            // no substitutions in template literals
+            if (alphabet.quote === '`') data = data.replace(/\$(?=\{)/g, '\\$');
+            // keep `</script` and `<!--` out of the page (the literal undoes this)
             data = data.replace(/<(?=[\/!])/g, '\\x3c');
         }
-        let firstLine = `ι='${data}'`;
+        const quote = dense ? alphabet.quote : `'`;
+        let firstLine = `ι=${quote}${data}${quote}`;
 
         // 1. initialize some variables
         // the exact position of initialization depends on the options.
@@ -1402,7 +1416,8 @@ export class Packer {
             `;` +
                 (dense ?
                     // α is free here, see denseSymbol for the mapping
-                    `τ=τ*${DENSE_BASE}+(α=ι.charCodeAt(ρ++))-32-(α>39)-(α>92)`
+                    `τ=τ*${denseBase}+(α=ι.charCodeAt(ρ++))-${alphabet.first}` +
+                    alphabet.skip.map(k => `-(α>${k})`).join('')
                 :
                     `τ=τ*${1<<outBits}|ι.charCodeAt(ρ++)&${(1 << outBits) - 1}`
                 ) +

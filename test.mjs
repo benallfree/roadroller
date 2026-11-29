@@ -557,20 +557,25 @@ test('model upgrades (dynamicModels bits 2, 4, 8)', t => {
 });
 
 test('denseOutput', t => {
-    for (const dynamicModels of [0, 1, 15]) {
-        for (const allowFreeVars of [false, true]) {
-            const options = { dynamicModels, allowFreeVars, denseOutput: true };
-            t.is(packAndEval(UPGRADE_SAMPLE, options), UPGRADE_EXPECTED, JSON.stringify(options));
-            t.is(packAndEval('3 + 4 * 5', options), 23, JSON.stringify(options));
+    for (const denseOutput of [true, 93, 124]) {
+        for (const dynamicModels of [0, 1, 15]) {
+            for (const allowFreeVars of [false, true]) {
+                const options = { dynamicModels, allowFreeVars, denseOutput };
+                t.is(packAndEval(UPGRADE_SAMPLE, options), UPGRADE_EXPECTED, JSON.stringify(options));
+                t.is(packAndEval('3 + 4 * 5', options), 23, JSON.stringify(options));
+            }
         }
     }
 
-    // random data exercises every symbol, including the escaped `</` and `<!`
+    // random data exercises every symbol, including the escaped `</`, `<!` and `${`
     let data = '';
     while (data.length < 20000) data += String.fromCharCode(...crypto.randomBytes(1 << 12));
-    const packed = pack(data, { type: 'text', action: 'return', sparseSelectors: [0], denseOutput: true });
-    const code = packed.firstLine + packed.secondLine;
-    t.false(/<[\/!]/.test(code));
-    t.false(/[^\x20-\x7e]/.test(code));
-    t.is(packAndReturn(data, { type: 'text', sparseSelectors: [0], denseOutput: true }), data);
+    for (const [denseOutput, allowed] of [[93, /^[\x20-\x7e]*$/], [124, /^[\x01-\x0c\x0e-\x7f]*$/]]) {
+        const options = { type: 'text', sparseSelectors: [0], denseOutput };
+        const packed = pack(data, { ...options, action: 'return' });
+        const code = packed.firstLine + packed.secondLine;
+        t.false(/<[\/!]/.test(code), `${denseOutput}`);
+        t.true(allowed.test(code), `${denseOutput}`);
+        t.is(packAndReturn(data, options), data, `${denseOutput}`);
+    }
 });

@@ -197,8 +197,9 @@ export interface PackerOptions {
     numAbbreviations?: number;
     dynamicModels?: number; // bit flags out of DynamicModelFlags
     allowFreeVars?: boolean;
-    /** base-93 printable output for raw-size targets; the optimizer then minimizes the raw size */
-    denseOutput?: boolean;
+    /** denser output for raw-size targets: true or 93 (printable ASCII), or 124 (all one-byte chars
+     * except NUL, CR, \ and `); the optimizer then minimizes the raw size */
+    denseOutput?: boolean | 93 | 124;
     /** with DynamicModelFlags.MixerContext, one weight set per (previous byte >> this); 1..8, default 5 */
     mixerContextShift?: number;
 }

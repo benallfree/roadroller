@@ -73,11 +73,14 @@ Output options:
 -M|--max-memory MEGABYTES [Range: 10..1024, Default: 150]
   Configures the maximum memory usage.
   The actual usage might be lower. Use -v to print the actual usage.
--Zde|--dense-output [Default: false]
-  Writes the compressed data with 93 printable ASCII characters
-  instead of 64, so the raw output is about 8% smaller but compresses
-  worse with DEFLATE (zip, gzip). Use it when the raw size matters.
-  The optimizer then minimizes the raw size.
+-Zde|--dense-output[=93|124] [Default: off; 93 if given alone]
+  Writes the compressed data with more symbols than 64 so the raw
+  output gets smaller (it compresses worse with DEFLATE, zip, gzip).
+  Use it when the raw size matters; the optimizer then minimizes it.
+    93   Printable ASCII except ' and \ (about 8% smaller).
+    124  Every one-byte character except NUL, CR, \ and \` (about 13%
+         smaller). The output contains control characters, which are
+         fine in a <script> but awkward in editors.
 -D|--dirty [Default: false]
   Allow the decoder to pollute the global scope.
   This is unsafe in general, but if you know that this is safe
@@ -247,9 +250,9 @@ async function parseArgs(args) {
         } else if (m = matchOptArg('max-memory', 'M')) {
             if (options.maxMemoryMB !== undefined) throw 'duplicate --max-memory arguments';
             options.maxMemoryMB = parseInt(getArg(m), 10);
-        } else if (matchOpt('dense-output', 'Zde')) {
+        } else if (m = opt.match(/^(?:--dense-output|-Zde)(?:=?(93|124))?$/)) {
             if (options.denseOutput !== undefined) throw 'duplicate --dense-output arguments';
-            options.denseOutput = true;
+            options.denseOutput = m[1] ? parseInt(m[1], 10) : true;
         } else if (m = matchOptArg('dirty', 'D')) {
             if (options.allowFreeVars !== undefined) throw 'duplicate --dirty arguments';
             options.allowFreeVars = true;
