@@ -818,6 +818,9 @@ const denseAlphabet = denseOutput =>
     !denseOutput ? null : DENSE_ALPHABETS[denseOutput === true ? 93 : denseOutput] || (() => {
         throw new Error('Packer: denseOutput should be true, 93 or 124');
     })();
+// the rANS state has to keep ceil(log2(symbols)) + precision + 1 bits within ANS_BITS
+const maxPrecision = options => ANS_BITS - 1 - (denseAlphabet(options.denseOutput) ? 7 : 6);
+
 const denseSymbol = ({ first, skip }) => d => {
     let c = first + d;
     for (const k of skip) if (c >= k) ++c;
@@ -1112,6 +1115,9 @@ export class Packer {
         const dense = !!alphabet;
         const denseBase = dense ? alphabet.base : 0;
         const outBits = dense ? -denseBase : 6;
+        if (options.precision > maxPrecision(options)) {
+            throw new Error(`Packer: precision can be at most ${maxPrecision(options)} with this output`);
+        }
         // TODO again, this should be controlled dynamically
         const modelQuotes = !!(options.dynamicModels & DYN_MODEL_QUOTES);
 
@@ -1810,8 +1816,8 @@ export class Packer {
             temperature *= 0.99;
         }
 
-        // optimize precision
-        await search(1, 21, LINEAR, [12, 14, 16], 'precision',
+        // optimize precision (dense outputs need one more bit of rANS state, see maxPrecision)
+        await search(1, maxPrecision(this.options), LINEAR, [12, 14, 16], 'precision',
             i => ({ ...best, precision: i }));
         if (best.precision === this.options.precision) delete best.precision;
 

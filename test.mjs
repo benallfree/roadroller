@@ -567,6 +567,10 @@ test('denseOutput', t => {
         }
     }
 
+    // the denser alphabets need one more bit of rANS state
+    t.is(packAndEval('3 + 4 * 5', { denseOutput: 124, precision: 20 }), 23);
+    t.throws(() => pack('3 + 4 * 5', { denseOutput: 124, precision: 21 }));
+
     // random data exercises every symbol, including the escaped `</`, `<!` and `${`
     let data = '';
     while (data.length < 20000) data += String.fromCharCode(...crypto.randomBytes(1 << 12));
