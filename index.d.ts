@@ -177,7 +177,7 @@ export const enum DynamicModelFlags {
     Quotes = 1 << 0,
     /** extra context model hashing the current run of letters (pure JS, slower) */
     Word = 1 << 1,
-    /** one mixer weight set per (previous byte >> 5) (pure JS, slower) */
+    /** one mixer weight set per (previous byte >> mixerContextShift) (pure JS, slower) */
     MixerContext = 1 << 2,
     /** adaptive probability map after the mixer (pure JS, slower) */
     Apm = 1 << 3,
@@ -197,6 +197,10 @@ export interface PackerOptions {
     numAbbreviations?: number;
     dynamicModels?: number; // bit flags out of DynamicModelFlags
     allowFreeVars?: boolean;
+    /** base-93 printable output for raw-size targets; the optimizer then minimizes the raw size */
+    denseOutput?: boolean;
+    /** with DynamicModelFlags.MixerContext, one weight set per (previous byte >> this); 1..8, default 5 */
+    mixerContextShift?: number;
 }
 
 export interface OptimizedPackerOptions {

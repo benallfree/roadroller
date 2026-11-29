@@ -281,6 +281,7 @@ export const DYN_MODEL_QUOTES = 1;
 export const DYN_MODEL_WORD = 2;
 export const DYN_MODEL_MIXCTX = 4;
 export const DYN_MODEL_APM = 8;
+const DEFAULT_MIXER_CONTEXT_SHIFT = 5;
 
 export class DirectContextModel {
     constructor({ inBits, contextBits, precision, modelMaxCount, modelRecipBaseCount, arrayBufferPool, resourcePool }) {
@@ -535,7 +536,7 @@ export class DefaultModel extends LogisticMixModel {
 //
 // DYN_MODEL_WORD: an extra context model (placed first) whose context is a hash
 //   of the current run of letters (plus @ and `), or nothing outside such a run.
-// DYN_MODEL_MIXCTX: the mixer keeps one weight set per (previous byte >> 5).
+// DYN_MODEL_MIXCTX: the mixer keeps one weight set per (previous byte >> mixerContextShift, default 5).
 // DYN_MODEL_APM: an adaptive probability map (17 interpolated buckets over the
 //   mixer's stretched output, one row per partial-byte context) averaged with
 //   the mixer output. the mixer learns from the final probability.
@@ -547,6 +548,7 @@ export class UpgradedModel extends DefaultModel {
         super({ ...options, sparseSelectors: wordModel ? [0, ...options.sparseSelectors] : options.sparseSelectors });
         this.wordModel = wordModel;
         this.mixerContext = !!(dynamicModels & DYN_MODEL_MIXCTX);
+        this.mixerContextShift = options.mixerContextShift || DEFAULT_MIXER_CONTEXT_SHIFT;
         this.weightShift = ceilLog2(this.models.length);
         this.word = 0;
 
@@ -597,7 +599,7 @@ export class UpgradedModel extends DefaultModel {
             this.models[0].sparseContext = this.word * 997 | 0;
         }
         if (this.mixerContext) {
-            this.weightOffset = currentByte >> 5 << this.weightShift;
+            this.weightOffset = currentByte >> this.mixerContextShift << this.weightShift;
         }
         this.apmBitContext = 1;
     }
@@ -834,6 +836,7 @@ export class Packer {
             allowFreeVars: options.allowFreeVars,
             disableWasm: options.disableWasm,
             denseOutput: options.denseOutput,
+            mixerContextShift: options.mixerContextShift,
         };
 
         this.inputs = inputs.map(({ data, type, action }) => ({ data, type, action })); // for worker threads
@@ -1116,7 +1119,10 @@ export class Packer {
         const numModels = numModelsFromOptions(options);
         // mixer weight index, see UpgradedModel
         const weightShift = ceilLog2(numModels);
-        const weightIndex = mixerContext ? `ο[λ-1]>>5<<${weightShift}|μ` : `μ`;
+        const mixerContextShift = options.mixerContextShift || DEFAULT_MIXER_CONTEXT_SHIFT;
+        const weightIndex = mixerContext ?
+            (mixerContextShift ? `ο[λ-1]>>${mixerContextShift}<<${weightShift}|μ` : `ο[λ-1]<<${weightShift}|μ`) :
+            `μ`;
         const predictionBits = 8 * predictionBytesPerContext(compressOptions);
         const countBits = 8 * countBytesPerContext(compressOptions);
 
@@ -1243,7 +1249,7 @@ export class Packer {
         const secondLineInit = [
             [`θ`, `1<<${precision + 1}`],
             [`ω`, mixerContext ?
-                `Array(${(1 << (inBits - 5)) << weightShift}).fill(0)` :
+                `Array(${(1 << Math.max(0, inBits - mixerContextShift)) << weightShift}).fill(0)` :
                 `${JSON.stringify(Array(numModels).fill(0))}`],
             [`π`, `new Uint${predictionBits}Array(${contextSize}).fill(1<<${precision - 1})`],
             [`κ`, `new Uint${countBits}Array(${contextSize})`],
@@ -1731,6 +1737,15 @@ export class Packer {
         const otherDynamicModels = this.options.dynamicModels & ~DYN_MODEL_QUOTES;
         await scoreBatch([0, 1].map(i => ({ ...best, dynamicModels: otherDynamicModels | i })), 'dynamicModels', [0, 1 / 2]);
         if (best.dynamicModels === this.options.dynamicModels) delete best.dynamicModels;
+
+        // optimize mixerContextShift if the mixer context is in use (smaller is better for larger inputs)
+        if (this.options.dynamicModels & DYN_MODEL_MIXCTX) {
+            const shifts = [3, 4, 5, 6];
+            for (let i = 0; i < shifts.length; ++i) {
+                await updateBestAndReportProgress({ ...best, mixerContextShift: shifts[i] }, 'mixerContextShift', i / shifts.length);
+            }
+            if (best.mixerContextShift === (this.options.mixerContextShift || DEFAULT_MIXER_CONTEXT_SHIFT)) delete best.mixerContextShift;
+        }
 
         // optimize numAbbreviations
         await search(0, maxAbbreviations, LINEAR, [0, 16, 32, 64], 'numAbbreviations',

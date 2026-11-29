@@ -106,11 +106,14 @@ Output options:
              This is only useful when every quotes are paired, so it
              can't be used in English texts with contractions (e.g. isn't).
     2        Adds a context model for the current run of letters.
-    4        Picks the mixer weights by the previous byte >> 5.
+    4        Picks the mixer weights by the previous byte >> 5 (see -Zms).
     8        Adds an adaptive probability map (APM) after the mixer.
              2, 4 and 8 make the decoder larger (~25, ~10 and ~90 bytes)
              and only pay off for larger inputs; they also disable the
              faster WebAssembly model, so packing gets slower.
+-Zms|--mixer-context-shift SHIFT [Range: 1..8, Default: 5]
+  With -Zdy bit 4, uses one mixer weight set per (previous byte >> SHIFT).
+  Smaller values (more weight sets) suit larger inputs.
 -Zlr|--learning-rate RATE [Range: 1..2^53, Default: 500]
   Configures the learning rate of context mixer; smaller adapts faster.
 -Zmc|--model-max-count COUNT [Range: 1..32767, Default: 5]
@@ -275,6 +278,9 @@ async function parseArgs(args) {
         } else if (m = matchOptArg('dynamic-models', 'Zdy')) {
             if (options.dynamicModels !== undefined) throw 'duplicate --dynamic-models arguments';
             options.dynamicModels = parseInt(getArg(m), 10);
+        } else if (m = matchOptArg('mixer-context-shift', 'Zms')) {
+            if (options.mixerContextShift !== undefined) throw 'duplicate --mixer-context-shift arguments';
+            options.mixerContextShift = parseInt(getArg(m), 10);
         } else if (m = matchOptArg('learning-rate', 'Zlr')) {
             if (options.recipLearningRate !== undefined) throw 'duplicate --learning-rate arguments';
             options.recipLearningRate = parseInt(getArg(m), 10);
@@ -350,6 +356,9 @@ async function parseArgs(args) {
     if (options.dynamicModels !== undefined && !between(0, options.dynamicModels, 15)) {
         throw 'invalid --dynamic-models argument';
     }
+    if (options.mixerContextShift !== undefined && !between(1, options.mixerContextShift, 8)) {
+        throw 'invalid --mixer-context-shift argument';
+    }
     if (options.recipLearningRate !== undefined && !between(1, options.recipLearningRate, 2**53)) {
         throw 'invalid --learning-rate argument';
     }
@@ -414,6 +423,9 @@ async function compress({ inputs, options, optimize, searchOptions, outputPath, 
             }
             if (typeof combined.recipLearningRate === 'number') {
                 args = `-Zlr${combined.recipLearningRate} ${args}`;
+            }
+            if (typeof combined.mixerContextShift === 'number') {
+                args = `-Zms${combined.mixerContextShift} ${args}`;
             }
             if (typeof combined.dynamicModels === 'number') {
                 args = `-Zdy${combined.dynamicModels} ${args}`;

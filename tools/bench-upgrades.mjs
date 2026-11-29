@@ -2,7 +2,7 @@
 // usage: node tools/bench-upgrades.mjs <benchDir> '<json {name: options}>' [optimizeLevel]
 // env: FILES=a,b (default wellfire), ZOPFLI=1 to add a zopfli footnote column.
 // For every file <benchDir>/<name>.js and every option set, packs with action `eval`
-// (the shipped form) and reports the raw size of firstLine + '\n' + secondLine.
+// (the shipped form) and reports the raw size of firstLine + secondLine (what the CLI writes).
 // It then verifies the decoder: packs again with action `return` and the same
 // (possibly optimized) parameters, evaluates it and compares with the baseline
 // decoder's output for the same quotes setting (which changes re-escaping).
@@ -24,7 +24,7 @@ const zopfliSize = code => {
     return execFileSync('zopfli', ['-c', f], { maxBuffer: 1 << 26 }).length;
 };
 
-const PARAMS = ['sparseSelectors', 'modelMaxCount', 'modelRecipBaseCount', 'precision', 'recipLearningRate', 'numAbbreviations', 'dynamicModels'];
+const PARAMS = ['sparseSelectors', 'modelMaxCount', 'modelRecipBaseCount', 'precision', 'recipLearningRate', 'numAbbreviations', 'dynamicModels', 'mixerContextShift'];
 const pick = o => Object.fromEntries(PARAMS.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
 const run = (data, action, options) => {
     const p = new Packer([{ data, type: 'js', action }], options).makeDecoder();
@@ -32,7 +32,7 @@ const run = (data, action, options) => {
 };
 
 const expected = {}; // `${file},${quotesBit}` -> output of the baseline decoder
-console.log(`level ${level}  files ${files.join(',')}  (raw bytes of firstLine+'\\n'+secondLine)`);
+console.log(`level ${level}  files ${files.join(',')}  (raw bytes of firstLine+secondLine, as the CLI writes it)`);
 for (const [name, opts] of Object.entries(variants)) {
     const row = [name.padEnd(16)];
     for (const f of files) {
@@ -41,7 +41,7 @@ for (const [name, opts] of Object.entries(variants)) {
         const packer = new Packer([{ data, type: 'js', action: 'eval' }], { ...opts });
         if (level > 0) await packer.optimize(level);
         const packed = packer.makeDecoder();
-        const code = packed.firstLine + '\n' + packed.secondLine;
+        const code = packed.firstLine + packed.secondLine;
 
         const params = pick(packer.options);
         const quotes = params.dynamicModels & 1;
