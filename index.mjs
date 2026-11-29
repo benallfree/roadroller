@@ -1154,8 +1154,10 @@ export class Packer {
         const singleDigitSelectors = sparseSelectors.every(sel => sel < 512);
         const quotes = [...quotesSeen].sort((a, b) => a - b);
 
-        // 2+ decimal points doesn't seem to make any difference after DEFLATE
-        const modelBaseCount = { 1: '1', 2: '.5', 5: '.2', 10: '.1' }[modelRecipBaseCount] || `1/${modelRecipBaseCount}`;
+        // the shortest of the exact decimal (e.g. `.05`) and `1/n`; both parse to the same double as 1/n
+        const modelBaseCountDecimal = String(1 / modelRecipBaseCount).replace(/^0\./, '.');
+        const modelBaseCount = modelRecipBaseCount === 1 ? '1' :
+            modelBaseCountDecimal.length <= `1/${modelRecipBaseCount}`.length ? modelBaseCountDecimal : `1/${modelRecipBaseCount}`;
 
         // JS allows \0 but <script> replace it with U+FFFE,
         // so we are fine to use it with eval but not outside.
@@ -1164,17 +1166,16 @@ export class Packer {
             // but JS itself allows \0 so we don't need additional escapes for eval.
             '\0': '\\0',
             // any \r in template literals is replaced with \n.
-            '\r': options.allowFreeVars ? '\\r' : '\\\\r',
-            '\\': options.allowFreeVars ? '\\\\' : '\\\\\\\\',
-            '`': options.allowFreeVars ? '\\`' : '\\\\`',
+            '\r': '\\r',
+            '\\': '\\\\',
+            '`': '\\`',
         };
         const charEscapesInCharClass = {
             '\0': '\\0',
-            '"': options.allowFreeVars ? '"' : '\\"',
-            '\r': options.allowFreeVars ? '\\r' : '\\\\r',
-            '\n': options.allowFreeVars ? '\\n' : '\\\\n',
-            '\\': options.allowFreeVars ? '\\\\' : '\\\\\\\\',
-            ']': options.allowFreeVars ? '\\]' : '\\\\]',
+            '\r': '\\r',
+            '\n': '\\n',
+            '\\': '\\\\',
+            ']': '\\]',
         };
         const escapeCharInTemplate = c => charEscapesInTemplate[c] || c;
         const escapeCharInCharClass = c => charEscapesInCharClass[c] || c;
@@ -1211,12 +1212,16 @@ export class Packer {
         // for the easier manipulation of variables, every variable is named
         // in green alphabet and only replaced with the actual names at the end.
 
+        // a large JS input (always in ASCII) is appended to the string σ while decoding,
+        // because the spread in `String.fromCharCode(...ο)` can overflow the stack.
+        // the freeVars mode keeps the old way, so that no big array is left in the global scope.
+        const buildString = !options.allowFreeVars && !!preparedJs.code && inputLength >= TEXT_DECODER_THRESHOLD;
         const stringifiedInput = utf8 =>
-            // if the input length crosses the threshold,
-            // the input is either forced to be encoded in UTF-8
-            // or (in the case of JS inputs) always in ASCII thus can be decoded as UTF-8.
-            utf8 || inputLength >= TEXT_DECODER_THRESHOLD ?
-                `new TextDecoder().decode(new Uint8Array(ο))` :
+            // if the input length crosses the threshold, the input is either forced to be encoded in UTF-8
+            // or (in the case of JS inputs) always in ASCII, so each byte can be converted separately.
+            utf8 ? `new TextDecoder().decode(new Uint8Array(ο))` :
+            buildString ? `σ` :
+            inputLength >= TEXT_DECODER_THRESHOLD ? `ο.map(δ=>String.fromCharCode(δ)).join\`\`` :
                 `String.fromCharCode(...ο)`;
 
         const pow2 = n => {
@@ -1256,6 +1261,8 @@ export class Packer {
             // keep `</script` and `<!--` out of the page (the literal undoes this)
             data = data.replace(/<(?=[\/!])/g, '\\x3c');
         }
+        // the data literal is a default parameter of the decoder (see the end), so it only has to
+        // be a valid literal; nothing is nested in another string.
         const quote = dense ? alphabet.quote : `'`;
         let firstLine = `ι=${quote}${data}${quote}`;
 
@@ -1263,32 +1270,147 @@ export class Packer {
         // the exact position of initialization depends on the options.
         //
         // θ: common scaling factor
-        // ω: weights
         // π: predictions
         // κ: counts
+        // φ: per-model records (see step 8)
         const secondLineInit = [
             [`θ`, `1<<${precision + 1}`],
-            [`ω`, mixerContext ?
-                `Array(${(1 << Math.max(0, inBits - mixerContextShift)) << weightShift}).fill(0)` :
-                `${JSON.stringify(Array(numModels).fill(0))}`],
-            [`π`, `new Uint${predictionBits}Array(${contextSize}).fill(1<<${precision - 1})`],
-            [`κ`, `new Uint${countBits}Array(${contextSize})`],
+            // predictions are stored minus 2^(precision-1) in a signed array, so that no fill is needed
+            [`π`, `new Int${predictionBits}Array(${contextSize})`],
+            // counts never exceed modelMaxCount, so the signed array (one byte shorter) is used when it fits
+            [`κ`, `new ${modelMaxCount < 2 ** (countBits - 1) ? 'I' : 'Ui'}nt${countBits}Array(${contextSize})`],
+            [`φ`, `π`],
         ];
+        if (mixerContext) {
+            // ω: mixer weights, one set per previous byte >> mixerContextShift (see UpgradedModel).
+            // without the mixer context the weights are kept in φ instead.
+            secondLineInit.push([`ω`, `Array(${(1 << Math.max(0, inBits - mixerContextShift)) << weightShift}).fill(0)`]);
+        }
         if (apm) {
             // ψ: APM table, see UpgradedModel
             secondLineInit.push([`ψ`, `[...Array(${17 << inBits})].map((δ,μ)=>1/(1+Math.exp(8-μ%17)))`]);
         }
+        // whether the context 0 is never used, see step 8.
+        // (the word model hashes η instead of the last bytes, so its contexts can be anything)
+        const firstPassIsNumeric = !wordModel && selectors[0].length === 0 && (1 << contextBits) > (1 << inBits) + 129;
         if (!options.allowFreeVars) {
-            // see step 2 for the description
+            // see step 2 for the description.
+            // χ is not initialized: an undefined χ is falsy just like 0.
+            // τ is not initialized either, see step 5 (except for dense outputs).
             secondLineInit.unshift([`ο`, `[]`]);
-            secondLineInit.push([`τ`, `0`], [`ρ`, `0`], [`λ`, `0`]);
-            if (quotes.length > 0) {
-                secondLineInit.push([`χ`, `0`]);
+            secondLineInit.push([`ρ`, `0`], [`λ`, `0`]);
+            if (dense) secondLineInit.push([`τ`, `0`]);
+            if (buildString) {
+                // σ: decoded data as a string
+                secondLineInit.push([`σ`, `''`]);
             }
             if (wordModel) {
+                // η has to be 0 at first: an undefined η would make the very first context hash NaN
                 secondLineInit.push([`η`, `0`]);
             }
         }
+
+        // 10a. expansion of abbreviations after everything is decoded (the statements following the main loop)
+        //
+        // the input is `<replacement><abbr>...<replacement><abbr><code>`:
+        // split at the first abbreviation, take the replacement out and join the rest with it.
+        // this destructuring works in strict mode (the decoder is an arrow function), unlike `with`.
+        // it also clobbers π, so the GC can free it.
+        // the working string is σ if already there, otherwise κ.
+        const hasAbbrs = !!preparedJs.code && preparedJs.abbrs.length > 0;
+        const abbrWorkVar = buildString ? `σ` : `κ`;
+        let abbrLoop = '';
+        if (hasAbbrs) {
+            const w = abbrWorkVar;
+            const init = buildString ? `` : `κ=${stringifiedInput()}`;
+            const expand = sep => `[π,...ν]=${w}.split${sep},${w}=ν.join(π)`;
+
+            // one statement per abbreviation, splitting at a constant
+            let unrolled = init ? `${init};` : ``;
+            for (const [, abbr] of preparedJs.abbrs) {
+                unrolled += expand(`\`${escapeCharInTemplate(abbr)}\``) + ';';
+            }
+
+            // a loop finding the next abbreviation with a character class;
+            // the shorter character class is preferred
+            const abbrCharSet = new Set(preparedJs.abbrs.map(([, abbr]) => abbr.charCodeAt(0)));
+            const abbrCharClass1 = makeCharClass(abbrCharSet, true);
+            const abbrCharClass2 = makeCharClass(abbrCharSet, false);
+            const abbrCharClass = (abbrCharClass2.length < abbrCharClass1.length ? abbrCharClass2 : abbrCharClass1);
+            const looped = `for(${init};π=/[${abbrCharClass}]/.exec(${w});)${expand('(π)')};`;
+
+            abbrLoop = unrolled.length < looped.length ? unrolled : looped;
+        }
+
+        // 9. code to be executed after reading one byte
+        //
+        // ν is now the decoded byte plus additional topmost 1 bit.
+        // the byte is always written to ο; ν is updated only if the byte is used later.
+        const storeByte = keep => `ο[λ++]=ν-${keep ? '=' : ''}${1 << inBits}`;
+        // χ is updated according to ν:
+        // if we are in a string we either keep χ or reset to 0 if χ appeared again.
+        // otherwise we set χ to ν if ν is one of opening quotes.
+        // (we only process quotes that actually have appeared in the input)
+        const quoteByCode = `,χ=χ?ν-χ&&χ:${quotes.map(q => `ν==${q}`).join('|')}&&ν`;
+        // η: hash of the current run of letters (or false), see UpgradedModel
+        const wordUpdate = wordModel ? `,η=ν%32<27&ν>64&&η*997+ν|0` : ``;
+        let afterByte;
+        let abbrsExpandedOnline = false;
+        if (!buildString) {
+            afterByte = storeByte(quotes.length > 0 || wordModel) + (quotes.length > 0 ? quoteByCode : ``);
+        } else {
+            // the decoded character is also appended to the string σ.
+            // there are several ways to do so, and the shortest combination is used.
+
+            // the same update of χ with the decoded character γ:
+            // χ is then the array from `exec` (as good as the quote itself in `γ!=χ`), null or false.
+            const quoteChars = quotes.map(q => String.fromCharCode(q)).join('');
+            const quoteByChar = `,χ=χ?γ!=χ&&χ:/${quotes.length > 1 ? `[${quoteChars}]` : quoteChars}/.exec(γ)`;
+
+            // abbreviations can be expanded while decoding instead of at the end.
+            // an abbreviation seen for the first time is the end of its replacement, which is
+            // everything decoded so far (σ) and gets remembered in ο[γ], then σ starts over;
+            // an abbreviation seen again is replaced. so σ ends up being the expanded code.
+            // this needs a test for abbreviations (ο[digit] is a decoded byte and can't be used
+            // to tell them from other characters, and no abbreviation can be a digit for that reason).
+            let abbrTest;
+            if (hasAbbrs && preparedJs.abbrs.every(([, abbr]) => !/\d/.test(abbr))) {
+                const abbrCodes = preparedJs.abbrs.map(([, abbr]) => abbr.charCodeAt(0));
+                const otherCodes = [...new Set(combinedInput)].filter(c => !abbrCodes.includes(c));
+                // `expr<n` or `expr>n` if n separates the abbreviations from all other characters
+                const tests = [];
+                const trySeparation = (expr, f) => {
+                    const yes = abbrCodes.map(f), no = otherCodes.map(f);
+                    if (Math.max(...yes) < Math.min(...no)) tests.push(`${expr}<${Math.max(...yes) + 1}`);
+                    if (Math.max(...no) < Math.min(...yes)) tests.push(`${expr}>${Math.max(...no)}`);
+                };
+                if (otherCodes.length > 0) {
+                    trySeparation(`ν`, c => c);
+                    for (let m = 2; m < (1 << inBits); ++m) trySeparation(`ν%${m}`, c => c % m);
+                }
+                const abbrCharSet = new Set(abbrCodes);
+                tests.push(`/[${makeCharClass(abbrCharSet, true)}]/.test(γ)`);
+                tests.push(`/[${makeCharClass(abbrCharSet, false)}]/.test(γ)`);
+                abbrTest = tests.sort((a, b) => a.length - b.length)[0];
+            }
+
+            let best;
+            for (const online of abbrTest ? [false, true] : [false]) {
+                for (const byChar of quotes.length > 0 ? [false, true] : [false]) {
+                    const keepCode = (quotes.length > 0 && !byChar) || (online && abbrTest.includes('ν')) || wordModel;
+                    const char = `String.fromCharCode(${storeByte(keepCode)})`;
+                    const code =
+                        (online ? `γ=${char},σ=${abbrTest}?ο[γ]?σ+ο[γ]:(ο[γ]=σ,''):σ+γ` :
+                         byChar ? `σ+=γ=${char}` : `σ+=${char}`) +
+                        (quotes.length > 0 ? byChar ? quoteByChar : quoteByCode : ``);
+                    const length = code.length + (online ? 0 : abbrLoop.length);
+                    if (!best || length < best.length) best = { code, length, online };
+                }
+            }
+            afterByte = best.code;
+            abbrsExpandedOnline = best.online;
+        }
+        afterByte += wordUpdate;
 
         let secondLine =
             // 2. initialize more variables
@@ -1301,34 +1423,14 @@ export class Packer {
             // λ: write position in ο
             // χ: if in string the quote character code, otherwise 0 (same to state.quote)
             // we know the exact input length, so we don't have the end of data symbol
-            `for(${options.allowFreeVars ? `ο=[τ=ρ=λ=${quotes.length > 0 ? 'χ=' : ''}${wordModel ? 'η=' : ''}0]` : ''};` +
+            // (β and Σ are read before they are assigned, which only works with declared variables)
+            `for(${options.allowFreeVars ? `ο=[β=Σ=τ=ρ=λ=${quotes.length > 0 ? 'χ=' : ''}${wordModel ? 'η=' : ''}0]` : ''};` +
 
                 // 2. read until the known length
                 `λ<${inputLength};` +
 
-            // 9. code to be executed after reading one byte
-            (wordModel ?
-                // η: hash of the current run of letters (or false), see UpgradedModel
-                `ο[λ++]=ν-=${1 << inBits},` +
-                `η=ν%32<27&ν>64&&η*997+ν|0`
-            : '') +
-            (quotes.length > 0 ?
-                // ν is now the decode byte plus additional topmost 1 bit, write (and keep) it
-                (wordModel ? '' : `ο[λ++]=ν-=${1 << inBits}`) +
-
-                // update χ according to ν
-                `,χ=χ?` +
-                    // if we are in ν string we either keep χ or reset to 0 if χ appeared again
-                    `ν-χ&&χ:` +
-                    // otherwise we set χ to ν if ν is one of opening quotes
-                    // (we only process quotes that actually have appeared in the input)
-                    (quotes.length > 1 ?
-                        `(${quotes.map(q => `ν==${q}`).join('|')})&&ν` :
-                        `ν==${quotes[0]}&&ν`)
-            : wordModel ? '' :
-                // same as above but don't need to keep ν
-                `ο[λ++]=ν-${1 << inBits}`
-            ) +
+            // 9. code to be executed after reading one byte (see above)
+            afterByte +
 
             `)` +
 
@@ -1338,90 +1440,113 @@ export class Packer {
             // if ν got more than inBits bits we are done reading one input character
             `for(ν=1;ν<${1 << inBits};` +
 
-                // 6. calculate the mixed prediction Σ
-                //
-                // δ: context hash
-                // μ: model index 
-                // α: scratch variable
-                // ε: stretched probabilities later used by prediction adjustment
-                `ε=φ.map((δ,μ)=>(` +
-                    `α=π[δ]*2+1,` +
-                    // stretch(prob), needed for updates
-                    `α=Math.log(α/(θ-α)),` +
-                    `Σ-=ω[${weightIndex}]*α,` +
-                    // premultiply with learning rate
-                    `α/${recipLearningRate}` +
-                `)),` +
-
                 // 7. read a single bit from the normalized state
                 // depends both on step 5 (renormalization) and on step 6 (mixed prediction).
                 //
-                // Σ: squash(sum of weighted preds) followed by adjustment
+                // γ: sum of weighted probabilities
+                // Σ: squash(γ) followed by adjustment
                 (apm ?
                     // ξ: APM bucket position (later its fraction), ζ: APM index
-                    `ξ=Math.min(Math.max(8-Σ,0),15.99),ζ=ν*17+ξ|0,` +
-                    `Σ=~-θ*(1/(1+Math.exp(Σ))+ψ[ζ]+(ψ[ζ+1]-ψ[ζ])*(ξ%=1))/2|1,`
+                    `ξ=Math.min(Math.max(8-γ,0),15.99),ζ=ν*17+ξ|0,` +
+                    `Σ=~-θ*(1/(1+Math.exp(γ))+ψ[ζ]+(ψ[ζ+1]-ψ[ζ])*(ξ%=1))/2|1,`
                 :
-                    `Σ=~-θ/(1+Math.exp(Σ))|1,`
+                    `Σ=~-θ/(1+Math.exp(γ))|1,`
                 ) +
                 // β: decoded bit
                 `β=τ%θ<Σ,` +
-                `τ=τ%θ+(β?Σ:θ-Σ)*(τ>>${precision + 1})-!β*Σ,` +
-
-                // 8. update contexts and weights with β and ν (which is now the bit context)
-                //
-                // δ: context hash
-                // μ: model index (unique in the entire code)
-                // also makes use of φ and ε below.
-                `φ.map((δ,μ)=>(` +
-                    // update the bitwise context.
-                    // α is not used but used here to exploit a repeated code fragment
-                    `α=π[δ]+=` +
-                        `(β*${pow2(precision)}-π[δ]<<${29 - precision})/` +
-                            `((κ[δ]+=κ[δ]<${modelMaxCount})+${modelBaseCount})` +
-                        // this corresponds to delta in the DirectContextModel.update method;
-                        // we've already verified delta is within +/-2^31, so `>>>` is not required
-                        `>>${29 - precision},` +
-                    // update the weight
-                    `ω[${weightIndex}]+=ε[μ]*(β-Σ/θ)` +
-                `)),` +
+                // τ = freq*(τ>>bits)+τ%θ-cumfreq, rewritten as τ -= (τ>>bits)*(θ-freq)+cumfreq
+                `τ-=(τ>>${precision + 1})*(β?θ-Σ:Σ)+!β*Σ,` +
+                // the APM is updated right away (the models and weights are updated later, see step 8)
                 (apm ? `ψ[ζ]+=(β-ψ[ζ])*(1-ξ)/${APM_RECIP_RATE},ψ[++ζ]+=(β-ψ[ζ])*ξ/${APM_RECIP_RATE},` : '') +
-                `ν=ν*2+β` +
+                // ν is now the bit context
+                `ν+=ν+β` +
 
             `)` +
 
             `for(` +
 
-                // 4. calculate context hashes (can be done after 5, but placed here to fill the space)
-                // Σ: sum of weighted probabilities
-                // φ: an array of context hashes
+                // 8. update contexts and weights for the previous bit with β and Σ, then
+                // 4. calculate context hashes and 6. the mixed prediction, in a single pass over the models.
+                // (4 and 6 can be done after 5, but placed here to fill the space)
+                //
+                // the update is delayed to this point so that only one loop over the models is needed.
+                // each model only touches its own contexts and weight, so updating a model right before
+                // it is used again equals to updating every model right after the bit was read.
+                // the update after the very last bit is never done, which is fine.
+                //
+                // φ: an array of [context hash, stretched probability, weight] for each model,
+                //    which is replaced with a new array after everything in the old array is used.
+                //    the initial φ is the prediction array π (see below).
                 (singleDigitSelectors ?
-                    `φ='${selectors.map(i => i.join('')).join('0')}'.split(Σ=0)`
+                    `φ='${selectors.map(i => i.join('')).join('0')}'.split(γ=0)`
                 :
-                    `Σ=0,φ=${JSON.stringify(selectors)}`
-                ) + `.map((δ,μ)=>` +
-                    // δ: an array of context offsets (1: last byte, 2: second-to-last byte, ...)
-                    // μ: model index 
-                    // α: context hash accumulator
-                    `(` +
-                        (wordModel ? `α=μ?0:η,` : `α=0,`) +
-                        `${singleDigitSelectors ? `[...δ]` : `δ`}.map((δ,μ)=>` +
-                            // δ: context offset
-                            // redundant argument and parentheses exploit a common code fragment
-                            `(α=α*997+(ο[λ-δ]|0)|0)` +
-                        `),` +
-                        `${pow2(contextBits)}-1&α*997+ν${quotes.length > 0 ? '+!!χ*129' : ''}` +
-                    `)*${numModels}+μ` +
-                `)` +
+                    `γ=0,φ=${JSON.stringify(selectors)}`
+                ) +
+                    // δ: an array of context offsets (1: last byte, 2: second-to-last byte, ...),
+                    //    replaced by the context hash later
+                    // μ: model index
+                    // ρ: unused (the array itself), shadows the read position which is not used here
+                    // ι, ε, ω: context hash, stretched probability and weight for the previous bit.
+                    //    ι also shadows the compressed data which is not used here.
+                    //    for the very first bit φ[μ] is 0 (an element of π) and replaced by π itself,
+                    //    which makes all of them 0. the context 0 is then "updated", which changes
+                    //    its count (and with initialized β its prediction, so ι may be negative
+                    //    for the next model, which does nothing). but the context 0 is never used
+                    //    if the first model has no context bytes: its hash is then ν or ν+129.
+                    //    otherwise an empty array is used instead of π, so π[undefined] and κ[undefined]
+                    //    are updated; this is much slower in V8 for the entire decoding, though.
+                    // α: context hash accumulator, then a scratch variable
+                    // with the mixer context, the weights are in ω and φ keeps the weight index ς instead of
+                    // the weight, because the index for the next bit can differ after a byte boundary.
+                    // the word model starts its hash with η instead of 0.
+                    `.map((δ,μ,ρ,[ι,ε,${mixerContext ? 'ς' : 'ω'}]=φ[μ]||${firstPassIsNumeric ? 'π' : '[]'},α=${wordModel ? 'μ?0:η' : '0'})=>(` +
+                    // update the bitwise context.
+                    `π[ι]+=` +
+                        `(β*${pow2(precision)}-${pow2(precision - 1)}-π[ι]<<${29 - precision})/` +
+                            `((κ[ι]+=κ[ι]<${modelMaxCount})+${modelBaseCount})` +
+                        // this corresponds to delta in the DirectContextModel.update method;
+                        // we've already verified delta is within +/-2^31, so `>>>` is not required
+                        `>>${29 - precision},` +
+                    `${singleDigitSelectors ? `[...δ]` : `δ`}.map(δ=>` +
+                        // δ: context offset
+                        // ο[negative] is undefined and makes the whole sum NaN, so α gets 0 (NaN|0).
+                        // this is what a zero byte would give as well, because the offsets are in
+                        // the decreasing order: every offset before it was also out of range and α was 0.
+                        `α=α*997+ο[λ-δ]|0` +
+                    `),` +
+                    // α = 2*prediction+1 (π is offset by -2^(precision-1))
+                    `α=π[δ=(${pow2(contextBits)}-1&α*997+ν${quotes.length > 0 ? '+!!χ*129' : ''})*${numModels}+μ]*2+` +
+                        `${/^\d+$/.test(pow2(precision)) ? 2 ** precision + 1 : pow2(precision) + '+1'},` +
+                    // stretch(prob), needed for updates
+                    `α=Math.log(α/(θ-α)),` +
+                    // update the weight and add to the sum.
+                    // the adjustment is NaN for the very first bit and replaced by 0, the initial weight.
+                    // (`||0` also turns -0 into 0, which makes no difference in the sum.)
+                    (mixerContext ?
+                        // ω[undefined] (with the [] fallback) is a harmless named property
+                        `ω[ς]+=ε*(β-Σ/θ)||0,γ-=ω[ς=${weightIndex}]*α,` +
+                        // premultiply with learning rate
+                        `[δ,α/${recipLearningRate},ς]`
+                    :
+                        `γ-=(${firstPassIsNumeric ? `ω+=ε*(β-Σ/θ)||0` : `ω=ω+ε*(β-Σ/θ)||0`})*α,` +
+                        `[δ,α/${recipLearningRate},ω]`
+                    ) +
+                `))` +
             `;` +
 
                 // 5. renormalize (and advance the input offset) if needed
                 // this is also used to read the initial state from the input,
                 // so has to be placed before step 7 (read a single bit).
-                `τ<${pow2(28 - ceilLog2(outSymbols))}` +
+                // an undefined τ (the very first time) acts like 0 in both `τ>>n` and `τ*n|x`,
+                // which is one byte shorter than initializing it. (τ is always less than 2^31.)
+                // this is not possible when τ is an undeclared global variable.
+                // (dense outputs initialize τ, since `undefined*base+x` is NaN.)
+                (options.allowFreeVars || dense ?
+                    `τ<${pow2(28 - ceilLog2(outSymbols))}` :
+                    `τ>>${28 - outBits}<1`) +
             `;` +
                 (dense ?
-                    // α is free here, see denseSymbol for the mapping
+                    // α is free here (the one in step 8 is local), see denseSymbol for the mapping
                     `τ=τ*${denseBase}+(α=ι.charCodeAt(ρ++))-${alphabet.first}` +
                     alphabet.skip.map(k => `-(α>${k})`).join('')
                 :
@@ -1439,26 +1564,14 @@ export class Packer {
         } else {
             if (preparedJs.abbrs.length === 0) {
                 outputVar = (options.allowFreeVars ? 'κ=π=' : '') + stringifiedInput();
-            } else if (preparedJs.abbrs.length < 3) {
-                secondLine += `κ=${options.allowFreeVars ? 'π=' : ''}${stringifiedInput()};`;
-                for (const [, abbr] of preparedJs.abbrs) {
-                    secondLine += `with(κ.split(\`${escapeCharInTemplate(abbr)}\`))` +
-                        `κ=join(shift());`;
-                }
             } else {
-                // character class is probably uncompressible so the shorter one is preferred
-                const abbrCharSet = new Set(preparedJs.abbrs.map(([, abbr]) => abbr.charCodeAt(0)));
-                const abbrCharClass1 = makeCharClass(abbrCharSet, true);
-                const abbrCharClass2 = makeCharClass(abbrCharSet, false);
-                const abbrCharClass = (abbrCharClass2.length < abbrCharClass1.length ? abbrCharClass2 : abbrCharClass1);
-                secondLine +=
-                    `for(κ=${stringifiedInput()};π=/[${abbrCharClass}]/.exec(κ);)` +
-                        `with(κ.split(π))` +
-                            `κ=join(shift());`;
+                // see 10a. nothing is left to do if abbreviations were expanded while decoding.
+                outputVar = abbrWorkVar;
+                if (!abbrsExpandedOnline) secondLine += abbrLoop;
             }
         }
 
-        const [scopeSensitive, prefix, suffix] = {
+        const [, prefix, suffix] = {
             // TODO is it significantly slower than the indirect eval `(0,eval)`?
             'eval': [true, `eval(`, `)`],
 
@@ -1469,13 +1582,18 @@ export class Packer {
             'return': [true, ``, ``],
         }[mainInputAction];
 
+        // assigned but not initialized; δ and μ are always local to .map() and excluded
+        // (α is the scratch variable of the dense renormalization, ξ and ζ belong to the APM)
+        const uninitVars = [
+            ...(quotes.length > 0 ? 'χ' : ''), ...'Σβγντ', ...(dense ? 'α' : ''), ...(apm ? 'ξζ' : ''),
+        ].filter(v => secondLineInit.every(([w]) => v !== w));
+
         const placeholderNames =
             'ι' +
             // initialized from function arguments, so should be the first
             secondLineInit.map(([v]) => v).join('') +
             // remaining variables can be in any order
-            // (χ goes last since it's unused and unnamed when there are no quotes)
-            [...'Σαβδεθκλμνοπρτφω' + (wordModel ? 'η' : '') + (apm ? 'ψξζ' : '') + 'χ']
+            [...'Σαβγδεθκλμνοπρτφχω' + (wordModel ? 'η' : '') + (apm ? 'ξζ' : '') + (mixerContext ? 'ς' : '')]
                 .filter(v => secondLineInit.every(([w]) => v !== w)).join('');
         const actualNames =
             // should use letters from existing names that we can't remove,
@@ -1485,45 +1603,21 @@ export class Packer {
             'Uiny' + // from `Uint##Array`, the best possible without any further duplicate
             'xp' + // from `exp`
             (quotes.length > 0 ? 'f' : '') + // from `for`
-            // from `Math.log`, `new` and `map`, as many as the upgrades need
-            'lgwm'.slice(0, (wordModel ? 1 : 0) + (apm ? 3 : 0));
+            'SgjklmqsvwzBD'; // spares
 
         if (options.allowFreeVars) {
             firstLine += ';';
-        } else if (dense) {
-            // the data is passed as the first argument, outside of the Function body string
-            // so that it only has to avoid ' and \:
-            //   Function(...'Mchar...',"...")('...', /*initial expressions for c, h, ...*/)
-            const data = firstLine.slice(firstLine.indexOf('=') + 1);
-            const args = `${data},` + secondLineInit.map(([, e]) => e).join(',');
-            firstLine = `Function(...'${actualNames}',"`;
-            if (scopeSensitive) {
-                firstLine = prefix + firstLine;
-                const needSpace = outputVar.match(/^[A-Za-z0-9_$\u0380-\u03ff]/);
-                secondLine += `return${needSpace ? ' ' : ''}${outputVar}")(${args})${suffix}`;
-            } else {
-                secondLine += `${prefix}${outputVar}${suffix}")(${args})`;
-            }
-        }
-
-        if (options.allowFreeVars) {
             secondLine = secondLineInit.map(([v, e]) => `${v}=${e};`).join('') + secondLine + prefix + outputVar + suffix;
-        } else if (!dense) {
-            // the function call will look like this:
-            //   ([M='...',],c,h,a,r,C,o,d,e,...)=>{...})([], /*initial expressions for c, h, ...*/)
-            // this is possible because Function arguments are simply concatenated with commas.
-            // fun fact: this even allows for `Function('a="foo','bar"','return a')()`!
-            firstLine = `Function("[${firstLine}"`;
-            secondLine = `,...']${actualNames.slice(1)}',"` + secondLine;
-            const args = `[],` + secondLineInit.map(([, e]) => e).join(',');
-            if (scopeSensitive) {
-                // we can't put the final call into the eval, so we should alter firstLine
-                firstLine = prefix + firstLine;
-                const needSpace = outputVar.match(/^[A-Za-z0-9_$\u0380-\u03ff]/);
-                secondLine += `return${needSpace ? ' ' : ''}${outputVar}")(${args})${suffix}`;
-            } else {
-                secondLine += `${prefix}${outputVar}${suffix}")(${args})`;
-            }
+        } else {
+            // the decoder is an immediately invoked arrow function whose parameters are
+            // all variables, initialized with default values:
+            //   eval(((M='...',c=[],h=1<<17,...,t,U,...)=>{...;return C})())
+            // every variable is local, so this also works inside modules (strict mode)
+            // and the final direct eval still sees the enclosing scope.
+            const params = secondLineInit.map(([v, e]) => `,${v}=${e}`).join('') + uninitVars.map(v => `,${v}`).join('');
+            firstLine = `${prefix}((${firstLine}`;
+            const needSpace = outputVar.match(/^[A-Za-z0-9_$\u0380-\u03ff]/);
+            secondLine = `${params})=>{${secondLine}return${needSpace ? ' ' : ''}${outputVar}})()${suffix}`;
         }
 
         // remap greek letters to the actual mapping
@@ -1539,7 +1633,7 @@ export class Packer {
         return {
             firstLine,
             firstLineLengthInBytes: bufLengthInBytes,
-            // the dense data literal (in firstLine or secondLine), excluded from the DEFLATE estimate
+            // the dense data literal (in firstLine), excluded from the DEFLATE estimate
             denseData: dense ? `${quote}${data}${quote}` : undefined,
             secondLine,
             freeVars,

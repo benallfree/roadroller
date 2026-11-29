@@ -392,7 +392,7 @@ function pack(data, options = {}) {
 
 function packAndEval(data, options = {}) {
     const { firstLine, secondLine, freeVars } = pack(data, options);
-    // Roadroller outputs use `with`, so we need to break the strictness inheritance with Function
+    // allowFreeVars outputs assign to undeclared variables, so we need to break the strictness inheritance with Function
     return Function('code', 'return eval(code)')(
         `var unused${freeVars.map(v => ',' + v).join('')};${firstLine}${secondLine}`);
 }
@@ -466,6 +466,22 @@ test('Packer with long inputs', t => {
     t.is(packAndEval(';'.repeat(LONG_ENOUGH_INPUT) + '42', { sparseSelectors: [0] }), 42);
     t.is(packAndEval(';'.repeat(LONG_ENOUGH_INPUT) + '"×"', { sparseSelectors: [0] }), '×');
     t.is(packAndEval(';'.repeat(LONG_ENOUGH_INPUT) + '"ㅋ"', { sparseSelectors: [0] }), 'ㅋ');
+});
+
+test('Packer in strict mode', t => {
+    // the decoder (without allowFreeVars) declares every variable, so it works in strict code like modules
+    const packAndEvalStrict = (data, options = {}) => {
+        const { firstLine, secondLine } = pack(data, options);
+        return Function('code', '"use strict"; return eval(code)')(firstLine + secondLine);
+    };
+    t.is(packAndEvalStrict('3 + 4 * 5'), 23);
+    t.is(packAndEvalStrict('const alpha = 42; alpha + alpha + alpha + alpha + alpha'), 42 * 5);
+    t.is(packAndEvalStrict('const alpha = 42, beta = 54; (alpha + alpha + alpha + alpha) * (beta + beta + beta + beta)'), 42 * 4 * 54 * 4);
+    const names = [...'abcdefghij'].map(c => c.repeat(5));
+    t.is(packAndEvalStrict(`let ${(names.join(',') + ';').repeat(5)}"'\`" + ${names.length}`), `'\`10`);
+    // long inputs are converted to a string while decoding
+    const long = `let alpha = 1, beta = "'\`";` + 'alpha += alpha + beta.length;'.repeat(LONG_ENOUGH_INPUT / 29 + 1) + 'alpha';
+    t.is(packAndEvalStrict(long, { sparseSelectors: [0, 1, 2] }), (0, eval)(long));
 });
 
 test('Packer with very high order context', t => {

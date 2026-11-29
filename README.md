@@ -45,13 +45,13 @@ By default Roadroller receives your JS code and returns a compressed JS code tha
 The resulting code will look like this: (the newline is mostly for the explanation and can be removed)
 
 ```javascript
-eval(Function("[M='Zos~ZyF_sTdvfgJ^bIq_wJWLGSIz}Chb?rMch}...'"
-,...']charCodeAtUinyxp',"for(;e<12345;c[e++]=p-128)/* omitted */;return o")([],[],12345678,/* omitted */))
+eval(((M='Zos~ZyF_sTdvfgJ^bIq_wJWLGSIz}Chb?rMch}...'
+,c=[],h=1<<17,/* omitted */)=>{for(;d<12345;c[d++]=x-=128/* omitted */)/* omitted */;return String.fromCharCode(...c)})())
 ```
 
 The first line is a compressed data. It can contain control characters like `` (U+001C) that might not render in certain environments. Nevertheless you should make sure that they are all copied in verbatim.
 
-The second line is a compressor tuned for this particular input. By default the decompressed data immediately goes through `eval`, but you can configure what to do with that.
+The second line is a compressor tuned for this particular input. By default the decompressed data immediately goes through `eval`, but you can configure what to do with that. The decompressor is an arrow function whose variables are all parameters, so it also works in strict mode (e.g. `<script type="module">`), and the direct `eval` still sees the enclosing scope.
 
 The first line is very incompressible unlike the second line, so ideally you should compress two lines separately. This is best done by using ADVZIP from [AdvanceCOMP] or [ECT]. The first line and second line may form a single statement as above so they should not be separated; you can only put whitespace between them.
 
