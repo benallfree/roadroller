@@ -536,7 +536,7 @@ export class DefaultModel extends LogisticMixModel {
 // DYN_MODEL_WORD: an extra context model (placed first) whose context is a hash
 //   of the current run of letters (plus @ and `), or nothing outside such a run.
 // DYN_MODEL_MIXCTX: the mixer keeps one weight set per (previous byte >> 5).
-// DYN_MODEL_APM: an adaptive probability map (33 interpolated buckets over the
+// DYN_MODEL_APM: an adaptive probability map (17 interpolated buckets over the
 //   mixer's stretched output, one row per partial-byte context) averaged with
 //   the mixer output. the mixer learns from the final probability.
 const APM_RECIP_RATE = 25;
@@ -552,9 +552,9 @@ export class UpgradedModel extends DefaultModel {
 
         this.apm = !!(dynamicModels & DYN_MODEL_APM);
         if (this.apm) {
-            // decoder: [...Array(N)].map((_,i)=>1/(1+Math.exp(8-i%33/2)))
+            // decoder: [...Array(N)].map((δ,μ)=>1/(1+Math.exp(8-μ%17)))
             this.apmTable = [];
-            for (let i = 0; i < (33 << options.inBits); ++i) this.apmTable.push(1 / (1 + Math.exp(8 - i % 33 / 2)));
+            for (let i = 0; i < (17 << options.inBits); ++i) this.apmTable.push(1 / (1 + Math.exp(8 - i % 17)));
             this.apmBitContext = 1;
         }
     }
@@ -564,11 +564,11 @@ export class UpgradedModel extends DefaultModel {
         if (!this.apm) return prob;
 
         // decoder (Σ is -total before this):
-        //   ξ=Math.min(Math.max(16-Σ*2,0),31.99),ζ=ν*33+ξ|0,
-        //   Σ=~-θ*(1/(1+Math.exp(Σ))+A[ζ]+(A[ζ+1]-A[ζ])*(ξ%=1))/2|1
+        //   ξ=Math.min(Math.max(8-Σ,0),15.99),ζ=ν*17+ξ|0,
+        //   Σ=~-θ*(1/(1+Math.exp(Σ))+ψ[ζ]+(ψ[ζ+1]-ψ[ζ])*(ξ%=1))/2|1
         const sum = -this.total;
-        let x = Math.min(Math.max(16 - sum * 2, 0), 31.99);
-        const k = this.apmBitContext * 33 + x | 0;
+        let x = Math.min(Math.max(8 - sum, 0), 15.99);
+        const k = this.apmBitContext * 17 + x | 0;
         x %= 1;
         const t = this.apmTable;
         this.apmIndex = k;
@@ -581,7 +581,7 @@ export class UpgradedModel extends DefaultModel {
         super.update(actualBit, context);
         if (!this.apm) return;
 
-        // decoder: A[ζ]+=(β-A[ζ])*(1-ξ)/25,A[ζ+1]+=(β-A[ζ+1])*ξ/25
+        // decoder: ψ[ζ]+=(β-ψ[ζ])*(1-ξ)/25,ψ[++ζ]+=(β-ψ[ζ])*ξ/25
         const t = this.apmTable, k = this.apmIndex, x = this.apmFrac;
         t[k] += (actualBit - t[k]) * (1 - x) / APM_RECIP_RATE;
         t[k + 1] += (actualBit - t[k + 1]) * x / APM_RECIP_RATE;
@@ -1230,7 +1230,7 @@ export class Packer {
         ];
         if (apm) {
             // ψ: APM table, see UpgradedModel
-            secondLineInit.push([`ψ`, `[...Array(${33 << inBits})].map((δ,μ)=>1/(1+Math.exp(8-μ%33/2)))`]);
+            secondLineInit.push([`ψ`, `[...Array(${17 << inBits})].map((δ,μ)=>1/(1+Math.exp(8-μ%17)))`]);
         }
         if (!options.allowFreeVars) {
             // see step 2 for the description
@@ -1313,7 +1313,7 @@ export class Packer {
                 // Σ: squash(sum of weighted preds) followed by adjustment
                 (apm ?
                     // ξ: APM bucket position (later its fraction), ζ: APM index
-                    `ξ=Math.min(Math.max(16-Σ*2,0),31.99),ζ=ν*33+ξ|0,` +
+                    `ξ=Math.min(Math.max(8-Σ,0),15.99),ζ=ν*17+ξ|0,` +
                     `Σ=~-θ*(1/(1+Math.exp(Σ))+ψ[ζ]+(ψ[ζ+1]-ψ[ζ])*(ξ%=1))/2|1,`
                 :
                     `Σ=~-θ/(1+Math.exp(Σ))|1,`
@@ -1339,7 +1339,7 @@ export class Packer {
                     // update the weight
                     `ω[${weightIndex}]+=ε[μ]*(β-Σ/θ)` +
                 `)),` +
-                (apm ? `ψ[ζ]+=(β-ψ[ζ])*(1-ξ)/${APM_RECIP_RATE},ψ[ζ+1]+=(β-ψ[ζ+1])*ξ/${APM_RECIP_RATE},` : '') +
+                (apm ? `ψ[ζ]+=(β-ψ[ζ])*(1-ξ)/${APM_RECIP_RATE},ψ[++ζ]+=(β-ψ[ζ])*ξ/${APM_RECIP_RATE},` : '') +
                 `ν=ν*2+β` +
 
             `)` +
