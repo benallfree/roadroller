@@ -277,6 +277,11 @@ export class AnsDecoder {
 
 //------------------------------------------------------------------------------
 
+export const DYN_MODEL_QUOTES = 1;
+export const DYN_MODEL_WORD = 2;
+export const DYN_MODEL_MIXCTX = 4;
+export const DYN_MODEL_APM = 8;
+
 export class DirectContextModel {
     constructor({ inBits, contextBits, precision, modelMaxCount, modelRecipBaseCount, arrayBufferPool, resourcePool }) {
         this.inBits = inBits;
@@ -430,6 +435,8 @@ export class LogisticMixModel {
 
         this.mixedProb = 0;
         this.stretchedProbs = [];
+        // weights for the current weight set start at this offset (see UpgradedModel)
+        this.weightOffset = 0;
         this.weights = [];
         for (let i = 0; i < models.length; ++i) {
             this.stretchedProbs.push(0);
@@ -440,7 +447,7 @@ export class LogisticMixModel {
     predict(context = 0) {
         let total = 0;
         for (let i = 0; i < this.models.length; ++i) {
-            const weight = this.weights[i];
+            const weight = this.weights[this.weightOffset + i] || 0;
             const prob = this.models[i].predict(context) * 2 + 1;
             const stretchedProb = Math.log(prob / ((2 << this.precision) - prob));
             this.stretchedProbs[i] = stretchedProb;
@@ -463,7 +470,8 @@ export class LogisticMixModel {
 
             let prob = this.stretchedProbs[i];
             prob = prob / this.recipLearningRate;
-            this.weights[i] += prob * (actualBit - mixedProb);
+            const k = this.weightOffset + i;
+            this.weights[k] = (this.weights[k] || 0) + prob * (actualBit - mixedProb);
         }
     }
 
@@ -518,6 +526,41 @@ export class DefaultModel extends LogisticMixModel {
         }
     }
 }
+
+//------------------------------------------------------------------------------
+
+// DefaultModel plus optional upgrades, selected by dynamicModels bits.
+// every operation here mirrors the decoder emitted by Packer.doPack bit for bit.
+//
+// DYN_MODEL_WORD: an extra context model (placed first) whose context is a hash
+//   of the current run of letters (plus @ and `), or nothing outside such a run.
+// DYN_MODEL_MIXCTX: the mixer keeps one weight set per (previous byte >> 5).
+export class UpgradedModel extends DefaultModel {
+    constructor(options) {
+        const { dynamicModels } = options;
+        const wordModel = !!(dynamicModels & DYN_MODEL_WORD);
+        super({ ...options, sparseSelectors: wordModel ? [0, ...options.sparseSelectors] : options.sparseSelectors });
+        this.wordModel = wordModel;
+        this.mixerContext = !!(dynamicModels & DYN_MODEL_MIXCTX);
+        this.weightShift = ceilLog2(this.models.length);
+        this.word = 0;
+    }
+
+    flushByte(currentByte, inBits) {
+        super.flushByte(currentByte, inBits);
+
+        if (this.wordModel) {
+            // decoder: η=ν%32<27&ν>64&&η*997+ν|0
+            this.word = currentByte % 32 < 27 && currentByte > 64 ? (this.word * 997 + currentByte) | 0 : 0;
+            this.models[0].sparseContext = this.word * 997 | 0;
+        }
+        if (this.mixerContext) {
+            this.weightOffset = currentByte >> 5 << this.weightShift;
+        }
+    }
+}
+
+export const hasModelUpgrades = options => !!(options.dynamicModels & ~DYN_MODEL_QUOTES);
 
 //------------------------------------------------------------------------------
 
@@ -590,6 +633,7 @@ export const compressWithDefaultModel = (input, options) => {
         resourcePool &&
         (options.preset || []).length === 0 &&
         !options.disableWasm &&
+        !hasModelUpgrades(options) &&
         !options.calculateByteEntropy &&
         options.sparseSelectors.length <= 64 &&
         options.sparseSelectors.every(sel => sel < 0x8000)
@@ -622,7 +666,7 @@ export const compressWithDefaultModel = (input, options) => {
         const inputLength = input.length;
         return { state, buf, inputLength, bufLengthInBytes, quotesSeen };
     } else {
-        const model = new DefaultModel(options);
+        const model = hasModelUpgrades(options) ? new UpgradedModel(options) : new DefaultModel(options);
         const ret = compressWithModel(input, model, options);
         ret.quotesSeen = model.quotesSeen;
         return ret;
@@ -701,13 +745,16 @@ export const defaultSparseSelectors = (numContexts = 12) => {
 const predictionBytesPerContext = options => (options.precision <= 8 ? 1 : options.precision <= 16 ? 2 : 4);
 const countBytesPerContext = options => (options.modelMaxCount < 128 ? 1 : options.modelMaxCount < 32768 ? 2 : 4);
 
+// the word model (DYN_MODEL_WORD) adds one more context model
+const numModelsFromOptions = options => options.sparseSelectors.length + (options.dynamicModels & DYN_MODEL_WORD ? 1 : 0);
+
 const contextBitsFromMaxMemory = options => {
     const bytesPerContext = predictionBytesPerContext(options) + countBytesPerContext(options);
-    let contextBits = floorLog2(options.maxMemoryMB * 1048576, options.sparseSelectors.length * bytesPerContext);
+    let contextBits = floorLog2(options.maxMemoryMB * 1048576, numModelsFromOptions(options) * bytesPerContext);
 
     // the decoder slightly overallocates the memory (~1%) so a naive calculation can exceed the memory limit;
     // recalculate the actual memory usage and decrease contextBits in that case.
-    const [, , actualNumContexts] = approximateWithTwoSigDigits(options.sparseSelectors.length << contextBits);
+    const [, , actualNumContexts] = approximateWithTwoSigDigits(numModelsFromOptions(options) << contextBits);
     if (actualNumContexts * bytesPerContext > options.maxMemoryMB * 1048576) --contextBits;
 
     return contextBits;
@@ -717,7 +764,6 @@ const contextBitsFromMaxMemory = options => {
 // the threshold is implementation-defined, but 2^16 - epsilon seems common.
 const TEXT_DECODER_THRESHOLD = 65000;
 
-const DYN_MODEL_QUOTES = 1;
 
 export class Packer {
     constructor(inputs, options = {}) {
@@ -782,7 +828,7 @@ export class Packer {
 
     get memoryUsageMB() {
         const contextBits = this.options.contextBits || contextBitsFromMaxMemory(this.options);
-        const [, , numContexts] = approximateWithTwoSigDigits(this.options.sparseSelectors.length << contextBits);
+        const [, , numContexts] = approximateWithTwoSigDigits(numModelsFromOptions(this.options) << contextBits);
         const bytesPerContext = predictionBytesPerContext(this.options) + countBytesPerContext(this.options);
         return numContexts * bytesPerContext / 1048576;
     }
@@ -1007,11 +1053,16 @@ export class Packer {
         const compressOptions = { ...options, inBits, outBits, modelQuotes, contextBits };
         const { buf, state, inputLength, bufLengthInBytes, quotesSeen } = compressWithDefaultModel(combinedInput, compressOptions);
 
-        const numModels = sparseSelectors.length;
+        const wordModel = !!(options.dynamicModels & DYN_MODEL_WORD);
+        const mixerContext = !!(options.dynamicModels & DYN_MODEL_MIXCTX);
+        const numModels = numModelsFromOptions(options);
+        // mixer weight index, see UpgradedModel
+        const weightShift = ceilLog2(numModels);
+        const weightIndex = mixerContext ? `ο[λ-1]>>5<<${weightShift}|μ` : `μ`;
         const predictionBits = 8 * predictionBytesPerContext(compressOptions);
         const countBits = 8 * countBytesPerContext(compressOptions);
 
-        const selectors = [];
+        const selectors = wordModel ? [[]] : [];
         for (const selector of sparseSelectors) {
             const bits = [];
             for (let j = 0; (1 << j) <= selector; ++j) {
@@ -1127,7 +1178,9 @@ export class Packer {
         // κ: counts
         const secondLineInit = [
             [`θ`, `1<<${precision + 1}`],
-            [`ω`, `${JSON.stringify(Array(numModels).fill(0))}`],
+            [`ω`, mixerContext ?
+                `Array(${(1 << (inBits - 5)) << weightShift}).fill(0)` :
+                `${JSON.stringify(Array(numModels).fill(0))}`],
             [`π`, `new Uint${predictionBits}Array(${contextSize}).fill(1<<${precision - 1})`],
             [`κ`, `new Uint${countBits}Array(${contextSize})`],
         ];
@@ -1137,6 +1190,9 @@ export class Packer {
             secondLineInit.push([`τ`, `0`], [`ρ`, `0`], [`λ`, `0`]);
             if (quotes.length > 0) {
                 secondLineInit.push([`χ`, `0`]);
+            }
+            if (wordModel) {
+                secondLineInit.push([`η`, `0`]);
             }
         }
 
@@ -1151,15 +1207,20 @@ export class Packer {
             // λ: write position in ο
             // χ: if in string the quote character code, otherwise 0 (same to state.quote)
             // we know the exact input length, so we don't have the end of data symbol
-            `for(${options.allowFreeVars ? `ο=[τ=ρ=λ=${quotes.length > 0 ? 'χ=' : ''}0]` : ''};` +
+            `for(${options.allowFreeVars ? `ο=[τ=ρ=λ=${quotes.length > 0 ? 'χ=' : ''}${wordModel ? 'η=' : ''}0]` : ''};` +
 
                 // 2. read until the known length
                 `λ<${inputLength};` +
 
             // 9. code to be executed after reading one byte
+            (wordModel ?
+                // η: hash of the current run of letters (or false), see UpgradedModel
+                `ο[λ++]=ν-=${1 << inBits},` +
+                `η=ν%32<27&ν>64&&η*997+ν|0`
+            : '') +
             (quotes.length > 0 ?
                 // ν is now the decode byte plus additional topmost 1 bit, write (and keep) it
-                `ο[λ++]=ν-=${1 << inBits}` +
+                (wordModel ? '' : `ο[λ++]=ν-=${1 << inBits}`) +
 
                 // update χ according to ν
                 `,χ=χ?` +
@@ -1170,7 +1231,7 @@ export class Packer {
                     (quotes.length > 1 ?
                         `(${quotes.map(q => `ν==${q}`).join('|')})&&ν` :
                         `ν==${quotes[0]}&&ν`)
-            :
+            : wordModel ? '' :
                 // same as above but don't need to keep ν
                 `ο[λ++]=ν-${1 << inBits}`
             ) +
@@ -1193,7 +1254,7 @@ export class Packer {
                     `α=π[δ]*2+1,` +
                     // stretch(prob), needed for updates
                     `α=Math.log(α/(θ-α)),` +
-                    `Σ-=ω[μ]*α,` +
+                    `Σ-=ω[${weightIndex}]*α,` +
                     // premultiply with learning rate
                     `α/${recipLearningRate}` +
                 `)),` +
@@ -1222,7 +1283,7 @@ export class Packer {
                         // we've already verified delta is within +/-2^31, so `>>>` is not required
                         `>>${29 - precision},` +
                     // update the weight
-                    `ω[μ]+=ε[μ]*(β-Σ/θ)` +
+                    `ω[${weightIndex}]+=ε[μ]*(β-Σ/θ)` +
                 `)),` +
                 `ν=ν*2+β` +
 
@@ -1242,7 +1303,7 @@ export class Packer {
                     // μ: model index 
                     // α: context hash accumulator
                     `(` +
-                        `α=0,` +
+                        (wordModel ? `α=μ?0:η,` : `α=0,`) +
                         `${singleDigitSelectors ? `[...δ]` : `δ`}.map((δ,μ)=>` +
                             // δ: context offset
                             // redundant argument and parentheses exploit a common code fragment
@@ -1306,7 +1367,7 @@ export class Packer {
             // initialized from function arguments, so should be the first
             secondLineInit.map(([v]) => v).join('') +
             // remaining variables can be in any order
-            [...'Σαβδεθκλμνοπρτφχω']
+            [...'Σαβδεθκλμνοπρτφχω' + (wordModel ? 'η' : '')]
                 .filter(v => secondLineInit.every(([w]) => v !== w)).join('');
         const actualNames =
             // should use letters from existing names that we can't remove,
@@ -1315,7 +1376,8 @@ export class Packer {
             'charCodeAt' +
             'Uiny' + // from `Uint##Array`, the best possible without any further duplicate
             'xp' + // from `exp`
-            (quotes.length > 0 ? 'f' : ''); // from `for`
+            (quotes.length > 0 ? 'f' : '') + // from `for`
+            (wordModel ? 'l' : ''); // from `Math.log`
 
         if (options.allowFreeVars) {
             firstLine += ';';
@@ -1565,7 +1627,9 @@ export class Packer {
         if (best.modelMaxCount === this.options.modelMaxCount) delete best.modelMaxCount;
 
         // optimize dynamicModels
-        await scoreBatch([0, 1].map(i => ({ ...best, dynamicModels: i })), 'dynamicModels', [0, 1 / 2]);
+        // only toggles the quotes model, upgrades in other bits are kept as given
+        const otherDynamicModels = this.options.dynamicModels & ~DYN_MODEL_QUOTES;
+        await scoreBatch([0, 1].map(i => ({ ...best, dynamicModels: otherDynamicModels | i })), 'dynamicModels', [0, 1 / 2]);
         if (best.dynamicModels === this.options.dynamicModels) delete best.dynamicModels;
 
         // optimize numAbbreviations

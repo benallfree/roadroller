@@ -333,7 +333,7 @@ async function parseArgs(args) {
     if (options.numAbbreviations !== undefined && !between(0, options.numAbbreviations, 64)) {
         throw 'invalid --num-abbreviations argument';
     }
-    if (options.dynamicModels !== undefined && !between(0, options.dynamicModels, 1)) {
+    if (options.dynamicModels !== undefined && !between(0, options.dynamicModels, 15)) {
         throw 'invalid --dynamic-models argument';
     }
     if (options.recipLearningRate !== undefined && !between(1, options.recipLearningRate, 2**53)) {
